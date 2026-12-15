@@ -1,6 +1,6 @@
 //! Writes a fixture vault for the schema upgrade tests
 //! (`girocrab-core/tests/schema_fixtures.rs`): demo data (connections,
-//! accounts, categories, rules, bookings), a user group, a manual loan and own
+//! accounts, categories, rules, bookings), user groups, a manual loan and own
 //! merchants, so every table that matters has rows.
 //!
 //! Usage: cargo run -q -p girocrab-core --example make_fixture_vault
@@ -33,8 +33,17 @@ fn main() {
             Some(girocrab_core::asset_classification::AssetClass::Equity),
         )
         .unwrap();
-        v.create_user_group("Fixture-Gruppe".into(), "folder".into())
+        let group = v
+            .create_user_group("Fixture-Gruppe".into(), "folder".into())
             .unwrap();
+        // the same subgroup name in two groups (#2627)
+        let other = v
+            .create_user_group("Fixture-Depots".into(), "folder".into())
+            .unwrap();
+        for parent in [group, other] {
+            v.create_user_group_in("Aufgelöst".into(), "archivebox".into(), Some(parent))
+                .unwrap();
+        }
         v.create_manual_loan(LoanSetup {
             name: "Fixture-Kredit".into(),
             original_cents: Some(1_000_000),
@@ -52,6 +61,16 @@ fn main() {
                 50_000,
             )
             .unwrap();
+        v.set_loan_conditions(
+            offline,
+            girocrab_core::loans::LoanConditions {
+                interest_rate_ppm: Some(25_000),
+                payment_cents: Some(1_500),
+                fixed_until: Some("2030-01-31".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let cash = v
             .create_offline_account(
                 "Fixture-Zahlungen".into(),

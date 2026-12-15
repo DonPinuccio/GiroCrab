@@ -1,7 +1,9 @@
 //! The website domain of the institution behind a bank connection or account (bank, broker, payment
 //! service, building society), for its logo. Matched by a stable identifier, never by the name the
-//! user sees: the connector, the institution code of the BIC, and for local savings and cooperative
-//! banks their name in the Bundesbank directory. Unknown or ambiguous institutes give `None`.
+//! user sees: the connector, the institution code of the BIC, else the bank's name in the Bundesbank
+//! directory (a local institute's group, a bank of the merchant dictionary). Without a German IBAN
+//! the bank name the connector or import gave stands in for the directory's. Unknown or ambiguous
+//! institutes give `None`.
 //!
 //! Only this domain is ever sent to a logo provider; the logo itself is fetched and cached by
 //! `Vault::fetch_logo` (`insights.rs`), under the user's single logo setting.
@@ -19,6 +21,8 @@ fn connector_domain(connector: ConnectorKind) -> Option<&'static str> {
         Ibkr => "interactivebrokers.com",
         Quirion => "quirion.de",
         Comdirect => "comdirect.de",
+        // FNZ Bank and the brands behind the one login (ebase, finvesto)
+        Fnz => "fnz.de",
         Direkt1822 => "1822direkt.de",
         Bunq => "bunq.com",
         PayPal => "paypal.com",
@@ -47,6 +51,8 @@ const BY_BIC_INSTITUTION: &[(&str, &str)] = &[
     ("HYVE", "hypovereinsbank.de"),
     ("PBNK", "postbank.de"),
     ("NTSB", "n26.com"),
+    // the merchant dictionary knows "Open Bank" only as the issuer behind Zinia
+    ("OPEN", "openbank.de"),
 ];
 
 /// Payment services reached through another login (a card login carries PayPal and Amazon too) are
@@ -60,8 +66,8 @@ pub fn institution_domain_for_connection(connector: ConnectorKind) -> Option<Str
     connector_domain(connector).map(str::to_string)
 }
 
-/// The domain for an account: its connector, else the BIC code of its IBAN, else the group a local
-/// institute belongs to. `None` when the institute is unclear.
+/// The domain for an account: its connector, else the BIC code of its IBAN, else the bank's name
+/// (see `bank_domain_by_name`). `None` when the institute is unclear.
 pub fn institution_domain(
     connector: Option<ConnectorKind>,
     kind: AccountKind,
@@ -81,7 +87,11 @@ pub fn institution_domain(
     if let Some(domain) = payment_service_domain(kind, &bank_name) {
         return Some(domain);
     }
-    let bic = fints_directory::bic_for_iban(iban.clone())?;
+    let Some(bic) = fints_directory::bic_for_iban(iban.clone()) else {
+        // No German IBAN (Revolut's are Lithuanian, a card has none): the bank's name as its
+        // connector or the import gave it, never the user's own label (`bank_label`).
+        return bank_domain_by_name(&bank_name);
+    };
     if let Some(code) = bic.get(..4)
         && let Some((_, domain)) = BY_BIC_INSTITUTION
             .iter()
@@ -89,7 +99,16 @@ pub fn institution_domain(
     {
         return Some((*domain).to_string());
     }
-    fints_directory::bank_name_for_iban(iban).and_then(|name| group_brand_domain(&name))
+    fints_directory::bank_name_for_iban(iban).and_then(|name| bank_domain_by_name(&name))
+}
+
+/// A local institute's group, else a bank of the merchant dictionary that the name stands for
+/// (DKB behind "Deutsche Kreditbank Berlin", whose BIC code belongs to the BayernLB). The group
+/// comes first: "Frankfurter Sparkasse" is a Sparkasse, although the dictionary also knows it as
+/// the bank behind 1822direkt.
+fn bank_domain_by_name(name: &str) -> Option<String> {
+    group_brand_domain(name)
+        .or_else(|| crate::merchants::bank_domain_by_name(name).map(str::to_string))
 }
 
 fn payment_service_domain(kind: AccountKind, bank_name: &str) -> Option<String> {
@@ -120,10 +139,11 @@ fn group_brand_domain(directory_name: &str) -> Option<String> {
 /// Domain whose logo stands for a securities position (ETF issuer, listed company), `None`
 /// when the tables do not know it. Needs no network: only the domain leaves the core later,
 /// never ISIN, name or quantity (see `docs/LOGOS_UI.md`). The first hit wins: ISIN or WKN of a
-/// merchant row, ISIN of `securities.tsv`, the issuer named in the position's name.
+/// merchant row, ISIN or WKN of `securities.tsv`, the issuer named in the position's name.
 pub fn security_logo_domain(isin: String, wkn: String, name: String) -> Option<String> {
     crate::merchants::security_domain_by_id(&isin, &wkn)
         .or_else(|| crate::securities::domain_for_isin(&isin))
+        .or_else(|| crate::securities::domain_for_wkn(&wkn))
         .or_else(|| crate::merchants::security_domain_by_name(&name))
         .map(str::to_string)
 }
@@ -149,6 +169,14 @@ mod tests {
             Some("traderepublic.com")
         );
         assert_eq!(
+            domain(Some(Fnz), AccountKind::Brokerage, "", "").as_deref(),
+            Some("fnz.de")
+        );
+        assert_eq!(
+            institution_domain_for_connection(Fnz).as_deref(),
+            Some("fnz.de")
+        );
+        assert_eq!(
             domain(Some(AmericanExpress), AccountKind::CreditCard, "", "").as_deref(),
             Some("americanexpress.com")
         );
@@ -165,7 +193,7 @@ mod tests {
         assert_eq!(domain(c, k, "", "PayPal").as_deref(), Some("paypal.com"));
         assert_eq!(domain(c, k, "", " Amazon ").as_deref(), Some("amazon.de"));
         assert_eq!(domain(c, k, "", "Sonstiges"), None);
-        // the name alone decides nothing for a bank account
+        // a payment service's name decides nothing for a bank account
         assert_eq!(
             domain(
                 Some(ConnectorKind::FinTsGeneric),
@@ -231,6 +259,52 @@ mod tests {
     }
 
     #[test]
+    fn a_bank_without_a_bic_code_of_its_own_is_found_by_its_name() {
+        use AccountKind::*;
+        let fints = Some(ConnectorKind::FinTsGeneric);
+        let psd2 = Some(ConnectorKind::EnableBanking);
+        // DKB shares the BIC code BYLA with the BayernLB: the directory's name decides, not the
+        // account's
+        let dkb = "DE76120300000000012345";
+        assert_eq!(domain(fints, Checking, dkb, "").as_deref(), Some("dkb.de"));
+        assert_eq!(
+            domain(fints, Checking, dkb, "Revolut").as_deref(),
+            Some("dkb.de")
+        );
+        // Revolut's German branch, and a Lithuanian IBAN that no directory knows: the bank name
+        // the connector gave
+        assert_eq!(
+            domain(None, Checking, "DE03100101780000012345", "").as_deref(),
+            Some("revolut.com")
+        );
+        let lt = "LT05325000000000012345";
+        assert_eq!(
+            domain(psd2, Checking, lt, "Revolut").as_deref(),
+            Some("revolut.com")
+        );
+        // a savings bank's card has no IBAN; the dictionary also knows Frankfurter Sparkasse as
+        // the bank behind 1822direkt, its group comes first
+        assert_eq!(
+            domain(fints, CreditCard, "", "Frankfurter Sparkasse").as_deref(),
+            Some("sparkasse.de")
+        );
+        // Open Bank by its own BIC code, not as the issuer behind Zinia
+        assert_eq!(
+            domain(fints, Checking, "DE44500342000000012345", "").as_deref(),
+            Some("openbank.de")
+        );
+        // a name of two banks: the table's order does not decide
+        assert_eq!(
+            domain(None, CreditCard, "", "Postbank Ndl der Deutsche Bank"),
+            None
+        );
+        // an unknown bank, no name or a shop: no guess
+        assert_eq!(domain(psd2, Checking, lt, "Musterbank"), None);
+        assert_eq!(domain(psd2, Checking, lt, ""), None);
+        assert_eq!(domain(None, Checking, "", "Amazon"), None);
+    }
+
+    #[test]
     fn a_connection_maps_by_its_connector_alone() {
         use ConnectorKind::*;
         assert_eq!(
@@ -256,6 +330,28 @@ mod tests {
         );
         // by WKN
         assert_eq!(d("", "A2PB5L", "").as_deref(), Some("franklintempleton.de"));
+        // issuers named in the ETF's name (the ESMA list of 2026-12-05 names them first)
+        for (name, domain) in [
+            ("SS SPDR MSCI Europe Value UCITS ETF", "ssga.com"),
+            ("Lyxor Core STOXX Europe 600 (DR)", "amundi.com"),
+            ("Franklin FTSE China UCITS ETF", "franklintempleton.de"),
+            ("Invesco Cybersecurity UCITS ETF", "invesco.com"),
+            ("WisdomTree Europe High Dividend UCITS ETF", "wisdomtree.eu"),
+            ("Deka DAX UCITS ETF", "deka.de"),
+            ("UBS MSCI World UCITS ETF", "ubs.com"),
+            (
+                "Levler EuroDefence Tech by Xtrackers UCITS ETF",
+                "deutsche-am.com",
+            ),
+        ] {
+            assert_eq!(d("", "", name).as_deref(), Some(domain), "{name}");
+        }
+        // a depot that gives only the WKN and no name (comdirect): `securities.tsv`
+        assert_eq!(d("", "716460", "716460").as_deref(), Some("sap.com"));
+        assert_eq!(
+            d("IE00BP3QZ601", "", "Edge Quality").as_deref(),
+            Some("ishares.com")
+        );
         // by the ETF's own name, before its issuer's
         assert_eq!(
             d("", "", "Vanguard FTSE All-World UCITS ETF").as_deref(),
@@ -263,7 +359,7 @@ mod tests {
         );
         assert_eq!(
             d("", "", "Xtrackers MSCI World Swap UCITS ETF 1C").as_deref(),
-            Some("dws.com")
+            Some("deutsche-am.com")
         );
         // by the ISIN of the securities table, whatever the name says
         assert_eq!(

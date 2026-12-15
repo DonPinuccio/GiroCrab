@@ -1,6 +1,6 @@
 use super::*;
 
-fn setup(anchor: &str, balance: i64, ppm: Option<i64>, expr: &str) -> LoanSetup {
+pub(super) fn setup(anchor: &str, balance: i64, ppm: Option<i64>, expr: &str) -> LoanSetup {
     LoanSetup {
         name: "Autokredit".into(),
         original_cents: Some(15_000_00),
@@ -11,7 +11,7 @@ fn setup(anchor: &str, balance: i64, ppm: Option<i64>, expr: &str) -> LoanSetup 
     }
 }
 
-fn temp_vault() -> (Arc<Vault>, crate::test_support::TempDir) {
+pub(super) fn temp_vault() -> (Arc<Vault>, crate::test_support::TempDir) {
     let dir = crate::test_support::TempDir::new("girocrab-loans");
     let p = dir.join("loans.db");
     let v = Vault::open(p.to_string_lossy().to_string(), vec![7u8; 32]).unwrap();
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 /// Giro account with three car-loan rates, a supermarket booking and a
 /// salary; returns (giro id, [rate ids], rewe id).
-fn seed(v: &Vault) -> (i64, Vec<i64>, i64) {
+pub(super) fn seed(v: &Vault) -> (i64, Vec<i64>, i64) {
     let db = v.db().unwrap();
     db.execute("INSERT INTO account_groups(name) VALUES ('G')", [])
         .unwrap();
@@ -56,7 +56,7 @@ fn seed(v: &Vault) -> (i64, Vec<i64>, i64) {
     (giro, rates, rewe)
 }
 
-fn balance(v: &Vault, id: i64) -> (i64, String, Option<i64>) {
+pub(super) fn balance(v: &Vault, id: i64) -> (i64, String, Option<i64>) {
     let a = v
         .list_accounts()
         .unwrap()
@@ -554,4 +554,438 @@ fn loan_rules_preview_and_manual_links_skip_other_currencies() {
         "Vault::open refreshes the stale loan balance after removing mismatched links"
     );
     drop(v);
+}
+
+/// #2345: individual split parts can be linked to manual loans; loan balance, status,
+/// preview and `list_loan_links` count each linked part's amount (not the whole booking).
+#[test]
+fn split_part_loan_link_drives_balance_preview_and_status() {
+    let (v, _p) = temp_vault();
+    let (_, _, rewe) = seed(&v);
+    // rewe is -50,00 € on 2026-09-15; split into -30,00 € and -20,00 €
+    let part = |amount_cents| crate::models::TransactionSplitInput {
+        uuid: None,
+        category_id: None,
+        amount_cents,
+        note: String::new(),
+    };
+    v.set_transaction_splits(rewe, vec![part(-30_00), part(-20_00)])
+        .unwrap();
+    let splits = v.list_transaction_splits(rewe).unwrap();
+    let (p1, p2) = (splits[0].uuid.clone(), splits[1].uuid.clone());
+
+    let loan_a = v
+        .create_manual_loan(setup("2026-08-01", 1_000_00, None, ""))
+        .unwrap();
+    let mut s_b = setup("2026-08-01", 500_00, None, "");
+    s_b.name = "Zweiter Kredit".into();
+    let loan_b = v.create_manual_loan(s_b).unwrap();
+
+    // validation errors
+    assert!(
+        v.set_split_part_loan(rewe, "  ".into(), Some(loan_a))
+            .is_err()
+    );
+    assert!(
+        v.set_split_part_loan(rewe, "does-not-exist".into(), Some(loan_a))
+            .is_err()
+    );
+    assert!(
+        v.set_split_part_loan(999_999, p1.clone(), Some(loan_a))
+            .is_err()
+    );
+    assert!(
+        v.set_split_part_loan(rewe, p1.clone(), Some(999_999))
+            .is_err()
+    );
+
+    // link first part to loan A: only -30,00 € reduces loan A
+    v.set_split_part_loan(rewe, p1.clone(), Some(loan_a))
+        .unwrap();
+    assert_eq!(balance(&v, loan_a).0, -970_00);
+    assert_eq!(balance(&v, loan_a).1, "2026-09-15");
+    let links = v.list_loan_links().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].transaction_id, rewe);
+    assert_eq!(links[0].part_uuid, p1);
+    assert_eq!(links[0].loan_account_id, loan_a);
+    assert!(!links[0].by_rule);
+
+    // preview includes the part link with shown_cents = -30,00 €
+    let preview = v
+        .preview_manual_loan(Some(loan_a), setup("2026-08-01", 1_000_00, None, ""), 50)
+        .unwrap();
+    assert_eq!(preview.match_count, 1);
+    assert_eq!(preview.status.remaining_cents, 970_00);
+    assert_eq!(preview.matches.len(), 1);
+    assert_eq!(preview.matches[0].id, rewe);
+    assert_eq!(preview.matches[0].shown_cents, Some(-30_00));
+
+    // link second part of the same booking to loan B
+    v.set_split_part_loan(rewe, p2.clone(), Some(loan_b))
+        .unwrap();
+    assert_eq!(balance(&v, loan_a).0, -970_00);
+    assert_eq!(balance(&v, loan_b).0, -480_00);
+    assert_eq!(v.list_loan_links().unwrap().len(), 2);
+
+    // moving second part to loan A adds both parts (-50,00 €) to loan A and restores loan B
+    v.set_split_part_loan(rewe, p2.clone(), Some(loan_a))
+        .unwrap();
+    assert_eq!(balance(&v, loan_a).0, -950_00);
+    assert_eq!(balance(&v, loan_b).0, -500_00);
+
+    // preview with two parts of the same booking linked to the same loan counts 1 booking,
+    // combines their payment (-50,00 €), and sets shown_cents = None (matches whole booking)
+    let both_preview = v
+        .preview_manual_loan(Some(loan_a), setup("2026-08-01", 1_000_00, None, ""), 50)
+        .unwrap();
+    assert_eq!(both_preview.match_count, 1);
+    assert_eq!(both_preview.matches.len(), 1);
+    assert_eq!(both_preview.matches[0].shown_cents, None);
+    assert_eq!(both_preview.status.payment_count, 1);
+    assert_eq!(both_preview.status.remaining_cents, 950_00);
+
+    // unlinking first part restores its -30,00 € on loan A while keeping second part (-20,00 €)
+    v.set_split_part_loan(rewe, p1.clone(), None).unwrap();
+    assert_eq!(balance(&v, loan_a).0, -980_00);
+    let links = v.list_loan_links().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].part_uuid, p2);
+
+    // re-linking first part works again
+    v.set_split_part_loan(rewe, p1.clone(), Some(loan_a))
+        .unwrap();
+    assert_eq!(balance(&v, loan_a).0, -950_00);
+
+    // changing a manual loan to Cash hides its part links and keeps unlinking safe (#2345)
+    v.set_account_kind(loan_a, AccountKind::Cash).unwrap();
+    assert!(v.list_loan_links().unwrap().is_empty());
+    let cash_page = v
+        .list_transactions(crate::models::BookingFilter {
+            account_ids: vec![loan_a],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(cash_page.transactions.is_empty());
+    let giro_row = v
+        .list_transactions(crate::models::BookingFilter::default())
+        .unwrap()
+        .transactions
+        .into_iter()
+        .find(|t| t.id == rewe)
+        .unwrap();
+    assert!(
+        giro_row
+            .parts
+            .iter()
+            .all(|p| p.loan_account_id.is_none() && p.loan_account_name.is_empty())
+    );
+    // unlinking a part whose previous loan is now Cash must succeed without NotFound
+    v.set_split_part_loan(rewe, p1, None).unwrap();
+
+    // USD split part cannot be assigned to a EUR loan, while unlinking an existing mismatched
+    // part link still succeeds (#2345, #2335)
+    let usd_tx = {
+        let db = v.db().unwrap();
+        let g: i64 = db
+            .query_row("SELECT id FROM account_groups LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO accounts(group_id, external_ref, name, kind, currency)
+             VALUES (?1, 'usd-split', 'USD-Konto', 'checking', 'USD')",
+            [g],
+        )
+        .unwrap();
+        let usd_acc = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO transactions(account_id, external_id, booking_date, amount_cents, currency, counterparty)
+             VALUES (?1, 'usd-split-1', '2026-09-20', -4000, 'USD', 'US Shop')",
+            [usd_acc],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+    v.set_transaction_splits(usd_tx, vec![part(-25_00), part(-15_00)])
+        .unwrap();
+    let usd_p1 = v.list_transaction_splits(usd_tx).unwrap()[0].uuid.clone();
+    let err = v
+        .set_split_part_loan(usd_tx, usd_p1.clone(), Some(loan_b))
+        .unwrap_err();
+    assert!(err.to_string().contains("Währung"), "{err}");
+    // pre-existing mismatched link can still be unlinked cleanly
+    v.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO loan_links(transaction_id, part_uuid, loan_account_id, source)
+             VALUES (?1, ?2, ?3, 'manual')",
+            params![usd_tx, &usd_p1, loan_b],
+        )
+        .unwrap();
+    v.set_split_part_loan(usd_tx, usd_p1, None).unwrap();
+}
+
+/// #2345: split-part loan links and unlinks merge cleanly in BOTH directions via `updated_ms`.
+#[test]
+fn merge_takes_over_split_part_loan_links_and_exclusions() {
+    let (a, pa) = temp_vault();
+    let (_, _, rewe) = seed(&a);
+    let part = |amount_cents| crate::models::TransactionSplitInput {
+        uuid: None,
+        category_id: None,
+        amount_cents,
+        note: String::new(),
+    };
+    a.set_transaction_splits(rewe, vec![part(-30_00), part(-20_00)])
+        .unwrap();
+    let splits = a.list_transaction_splits(rewe).unwrap();
+    let (p1, p2) = (splits[0].uuid.clone(), splits[1].uuid.clone());
+    let loan = a
+        .create_manual_loan(setup("2026-08-01", 1_000_00, None, ""))
+        .unwrap();
+    a.set_split_part_loan(rewe, p1.clone(), Some(loan)).unwrap();
+    a.set_split_part_loan(rewe, p2.clone(), Some(loan)).unwrap();
+    let expected = a.list_manual_loans().unwrap()[0].status.clone();
+    drop(a);
+
+    let (b, pb) = temp_vault();
+    let path_a = pa.join("loans.db").to_string_lossy().to_string();
+    let path_b = pb.join("loans.db").to_string_lossy().to_string();
+    b.merge_other_vault(path_a.clone(), vec![7u8; 32]).unwrap();
+    assert_eq!(b.list_manual_loans().unwrap()[0].status, expected);
+    assert_eq!(b.list_loan_links().unwrap().len(), 2);
+
+    // unlink part 1 on B (`excluded`, newer `updated_ms`) and merge A into B: B's exclusion stays
+    let b_rewe = b.list_loan_links().unwrap()[0].transaction_id;
+    b.set_split_part_loan(b_rewe, p1.clone(), None).unwrap();
+    assert_eq!(b.list_loan_links().unwrap().len(), 1);
+    b.merge_other_vault(path_a.clone(), vec![7u8; 32]).unwrap();
+    let links = b.list_loan_links().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].part_uuid, p2);
+    assert_eq!(
+        b.list_manual_loans().unwrap()[0].status.remaining_cents,
+        980_00
+    );
+    drop(b);
+
+    // reverse direction: A (still holding older `manual` link on p1) merges B (newer `excluded`):
+    // B's unlink reaches A and restores A's loan balance to 980,00 €
+    let a = Vault::open(path_a.clone(), vec![7u8; 32]).unwrap();
+    a.merge_other_vault(path_b.clone(), vec![7u8; 32]).unwrap();
+    let a_links = a.list_loan_links().unwrap();
+    assert_eq!(a_links.len(), 1);
+    assert_eq!(a_links[0].part_uuid, p2);
+    assert_eq!(
+        a.list_manual_loans().unwrap()[0].status.remaining_cents,
+        980_00
+    );
+
+    // later explicit re-link on A (even newer `updated_ms`) propagates back to B
+    a.set_split_part_loan(rewe, p1.clone(), Some(loan)).unwrap();
+    assert_eq!(
+        a.list_manual_loans().unwrap()[0].status.remaining_cents,
+        950_00
+    );
+    drop(a);
+    let b = Vault::open(path_b, vec![7u8; 32]).unwrap();
+    b.merge_other_vault(path_a, vec![7u8; 32]).unwrap();
+    assert_eq!(b.list_loan_links().unwrap().len(), 2);
+    assert_eq!(
+        b.list_manual_loans().unwrap()[0].status.remaining_cents,
+        950_00
+    );
+}
+
+/// The balance history of a manual loan follows its linked rates from the anchor day on
+/// instead of repeating today's balance (#3016), in the detail chart and in aggregates.
+#[test]
+fn balance_history_of_a_manual_loan_follows_its_linked_rates() {
+    let (v, _dir) = temp_vault();
+    let today = crate::dates::today();
+    let ago = |n: i64| crate::dates::iso(today - crate::dates::days(n));
+    let rates: Vec<i64> = {
+        let db = v.db().unwrap();
+        db.execute("INSERT INTO account_groups(name) VALUES ('G')", [])
+            .unwrap();
+        let g = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO accounts(group_id, external_ref, name, kind) VALUES (?1, 'giro', 'Giro', 'checking')",
+            [g],
+        )
+        .unwrap();
+        let giro = db.last_insert_rowid();
+        [20, 10]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                db.execute(
+                    "INSERT INTO transactions(account_id, external_id, booking_date, amount_cents, counterparty, purpose)
+                     VALUES (?1, ?2, ?3, -30000, 'Autobank AG', 'Rate Kreditvertrag 4711')",
+                    params![giro, format!("r{i}"), ago(n)],
+                )
+                .unwrap();
+                db.last_insert_rowid()
+            })
+            .collect()
+    };
+    let loan = v
+        .create_manual_loan(setup(&ago(30), 8_400_00, None, "Autobank"))
+        .unwrap();
+    let on =
+        |h: &[DailyBalance], n: i64| h.iter().find(|p| p.date == ago(n)).map(|p| p.balance_cents);
+
+    for hist in [
+        v.balance_history(vec![loan], 40).unwrap(),
+        v.balance_history_aggregate(vec![loan], 40).unwrap(),
+    ] {
+        // no value before the anchor day: the course starts there
+        assert_eq!(hist.first().map(|p| p.date.clone()), Some(ago(30)));
+        assert_eq!(hist.len(), 31);
+        assert_eq!(on(&hist, 30), Some(-8_400_00));
+        assert_eq!(on(&hist, 21), Some(-8_400_00));
+        assert_eq!(on(&hist, 20), Some(-8_100_00));
+        assert_eq!(on(&hist, 11), Some(-8_100_00));
+        assert_eq!(on(&hist, 10), Some(-7_800_00));
+        assert_eq!(on(&hist, 0), Some(-7_800_00));
+    }
+
+    // the course is computed, never stored: unlinking a rate changes it at once
+    v.set_booking_loan(rates[1], None).unwrap();
+    let hist = v.balance_history(vec![loan], 40).unwrap();
+    assert_eq!(on(&hist, 20), Some(-8_100_00));
+    assert_eq!(on(&hist, 0), Some(-8_100_00));
+}
+
+/// A manual loan that kept an own booking (kind change round trip) still starts its full
+/// history at the anchor when that booking is later (#3016).
+#[test]
+fn full_history_of_a_manual_loan_starts_at_the_anchor_before_an_own_booking() {
+    let (v, _dir) = temp_vault();
+    let today = crate::dates::today();
+    let ago = |n: i64| crate::dates::iso(today - crate::dates::days(n));
+    let loan = v
+        .create_manual_loan(setup(&ago(30), 8_400_00, None, "Autobank"))
+        .unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO transactions(account_id, external_id, booking_date, amount_cents, counterparty, purpose)
+             VALUES (?1, 'own', ?2, -1000, 'Bar', 'Eigene Buchung')",
+            params![loan, ago(10)],
+        )
+        .unwrap();
+
+    for hist in [
+        v.balance_history(vec![loan], 0).unwrap(),
+        v.balance_history_aggregate(vec![loan], 0).unwrap(),
+    ] {
+        assert_eq!(hist.first().map(|p| p.date.clone()), Some(ago(30)));
+    }
+}
+
+/// Another account whose balance is only known from a later opening date does not cut off
+/// the course of a manual loan (#3016).
+#[test]
+fn a_later_opening_of_another_account_keeps_the_history_of_a_manual_loan() {
+    let (v, _dir) = temp_vault();
+    let today = crate::dates::today();
+    let ago = |n: i64| crate::dates::iso(today - crate::dates::days(n));
+    let loan = v
+        .create_manual_loan(setup(&ago(30), 8_400_00, None, "Autobank"))
+        .unwrap();
+    let cash = {
+        let db = v.db().unwrap();
+        db.execute("INSERT INTO account_groups(name) VALUES ('Bar')", [])
+            .unwrap();
+        let g = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO accounts(group_id, external_ref, name, kind, balance_derived)
+             VALUES (?1, 'cash', 'Bargeld', 'cash', 1)",
+            params![g],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO opening_balances(account_id, opening_date, opening_cents) VALUES (?1, ?2, 0)",
+            params![id, ago(5)],
+        )
+        .unwrap();
+        id
+    };
+    let on =
+        |h: &[DailyBalance], n: i64| h.iter().find(|p| p.date == ago(n)).map(|p| p.balance_cents);
+
+    for hist in [
+        v.balance_history(vec![loan, cash], 40).unwrap(),
+        v.balance_history_aggregate(vec![loan, cash], 40).unwrap(),
+    ] {
+        assert_eq!(hist.first().map(|p| p.date.clone()), Some(ago(30)));
+        assert_eq!(on(&hist, 30), Some(-8_400_00));
+        assert_eq!(on(&hist, 10), Some(-8_400_00));
+        assert_eq!(on(&hist, 0), Some(-8_400_00));
+    }
+}
+
+/// Both public setters keep their own rules, and `link_map` holds each entry's
+/// link: a whole-booking link stays under `""` after the booking was split.
+#[test]
+fn one_link_map_keeps_whole_and_part_entries_apart() {
+    let (v, _p) = temp_vault();
+    let (_, rates, rewe) = seed(&v);
+    let loan_a = v
+        .create_manual_loan(setup("2026-08-01", 1_000_00, None, ""))
+        .unwrap();
+
+    let part = |amount_cents| crate::models::TransactionSplitInput {
+        uuid: None,
+        category_id: None,
+        amount_cents,
+        note: String::new(),
+    };
+    v.set_transaction_splits(rewe, vec![part(-30_00), part(-20_00)])
+        .unwrap();
+    let p1 = v.list_transaction_splits(rewe).unwrap()[0].uuid.clone();
+    v.set_split_part_loan(rewe, p1.clone(), Some(loan_a))
+        .unwrap();
+
+    // a split booking is refused as a whole, its unknown part is not found
+    let err = v.set_booking_loan(rewe, Some(loan_a)).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidInput { .. }), "{err:?}");
+    assert!(err.to_string().contains("Aufgeteilte Buchungen"));
+    let err = v
+        .set_split_part_loan(rewe, "does-not-exist".into(), Some(loan_a))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound { .. }), "{err:?}");
+    // a blank part uuid names no part, and never the whole booking
+    let err = v
+        .set_split_part_loan(rates[0], "  ".into(), Some(loan_a))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidInput { .. }), "{err:?}");
+    assert!(
+        !v.list_loan_links()
+            .unwrap()
+            .iter()
+            .any(|l| l.transaction_id == rates[0] && !l.by_rule)
+    );
+
+    // a whole-booking link of a booking split later (bypassing the guard) stays
+    // the booking's own and is not dropped from the map
+    v.set_booking_loan(rates[0], Some(loan_a)).unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO transaction_splits(transaction_id, amount_cents, uuid, position)
+             VALUES (?1, -150_00, 'r1', 0), (?1, -150_00, 'r2', 1)",
+            [rates[0]],
+        )
+        .unwrap();
+    let links = link_map(&v.db().unwrap()).unwrap();
+    let linked = |id: i64, uuid: &str| {
+        links
+            .get(&id)
+            .is_some_and(|l| l.contains(&(uuid.to_string(), loan_a)))
+    };
+    assert!(linked(rates[0], ""));
+    assert!(!linked(rewe, ""));
+    assert!(linked(rewe, &p1));
 }

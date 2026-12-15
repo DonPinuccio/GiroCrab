@@ -36,6 +36,14 @@ pub struct ExportCsvRow {
     #[uniffi(default)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub parts: Vec<BookingPart>,
+    /// Value date of the booking (column "Wertstellung", #2400).
+    #[uniffi(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub value_date: String,
+    /// Bank of the account (column "Bank", #2400).
+    #[uniffi(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bank: String,
 }
 
 impl ExportCsvRow {
@@ -50,10 +58,22 @@ impl ExportCsvRow {
         while let Some(part) = parts.next() {
             let mut row = self.clone();
             row.amount_cents = part.amount_cents;
-            row.category = part.category_name;
+            // the full path like an ordinary booking's line (#2528)
+            row.category = if part.category_path.is_empty() {
+                part.category_name
+            } else {
+                part.category_path
+            };
             if !part.note.is_empty() {
                 row.note = part.note;
             }
+            // a part carries its own tags (#2773)
+            row.tags = part
+                .tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             if parts.peek().is_some() {
                 row.balance_cents = None;
                 row.day_balance_cents = None;
@@ -92,6 +112,14 @@ pub struct ExportCsvColumns {
     #[uniffi(default)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub tags: bool,
+    /// Value date after "Datum" (#2400).
+    #[uniffi(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub value_date: bool,
+    /// Bank of the account after "Konto" (#2400).
+    #[uniffi(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bank: bool,
 }
 
 /// Options for exporting bookings from the vault as the standard CSV.
@@ -138,6 +166,7 @@ pub(crate) fn render_booking_csv(
     request: &BookingCsvRequest,
     balances: (Vec<BookingBalance>, Vec<DailyBalance>),
     mut balance_lines: Vec<ExportCsvBalanceLine>,
+    banks: HashMap<i64, String>,
 ) -> BookingCsvFile {
     let accounts: BTreeMap<_, _> = bookings
         .iter()
@@ -248,6 +277,8 @@ pub(crate) fn render_booking_csv(
             day_balance_cents,
             balance_cents: running.get(&b.id).copied(),
             parts: b.parts,
+            value_date: b.value_date.chars().take(10).collect(),
+            bank: banks.get(&b.account_id).cloned().unwrap_or_default(),
         });
     }
     BookingCsvFile {
@@ -273,7 +304,15 @@ pub fn export_csv(
             csv_text(&l.date)
         ));
     }
-    let mut header = vec!["Datum", "Konto", "Name"];
+    let mut header = vec!["Datum"];
+    if columns.value_date {
+        header.push("Wertstellung");
+    }
+    header.push("Konto");
+    if columns.bank {
+        header.push("Bank");
+    }
+    header.push("Name");
     if columns.iban {
         header.push("IBAN");
     }
@@ -298,11 +337,15 @@ pub fn export_csv(
     out.push_str("\r\n");
     for booking in rows {
         booking.write_lines(|r| {
-            let mut cols = vec![
-                csv_text(&r.date),
-                csv_text(&r.account_name),
-                csv_text(&r.counterparty),
-            ];
+            let mut cols = vec![csv_text(&r.date)];
+            if columns.value_date {
+                cols.push(csv_text(&r.value_date));
+            }
+            cols.push(csv_text(&r.account_name));
+            if columns.bank {
+                cols.push(csv_text(&r.bank));
+            }
+            cols.push(csv_text(&r.counterparty));
             if columns.iban {
                 cols.push(csv_text(&r.counterparty_iban));
             }
@@ -653,6 +696,89 @@ mod tests {
     }
 
     #[test]
+    fn split_part_lines_carry_the_full_category_path() {
+        use crate::models::TransactionSplitInput;
+        use crate::offline::ManualBookingSetup;
+        use crate::{AccountKind, Vault};
+        let dir = crate::test_support::TempDir::new("split-csv-category-path");
+        let vault = Vault::open(dir.join("v.db").display().to_string(), vec![7; 32]).unwrap();
+        let account = vault
+            .create_offline_account("Kasse".into(), AccountKind::Cash, "EUR".into(), 50_000)
+            .unwrap();
+        let food = vault
+            .create_category("Essen".into(), None, String::new(), String::new())
+            .unwrap();
+        let groceries = vault
+            .create_category(
+                "Lebensmittel".into(),
+                Some(food),
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+        let booking = |counterparty: &str, amount_cents: i64, category_id: Option<i64>| {
+            vault
+                .save_manual_booking(
+                    account,
+                    None,
+                    ManualBookingSetup {
+                        booking_date: crate::dates::iso(crate::dates::today()),
+                        amount_cents,
+                        counterparty: counterparty.into(),
+                        purpose: String::new(),
+                        category_id,
+                        note: String::new(),
+                    },
+                )
+                .unwrap()
+        };
+        let split = booking("Wochenmarkt", -10_000, None);
+        booking("Bäckerei", -2_000, Some(groceries));
+        vault
+            .set_transaction_splits(
+                split,
+                vec![
+                    TransactionSplitInput {
+                        uuid: None,
+                        category_id: Some(groceries),
+                        amount_cents: -6_000,
+                        note: String::new(),
+                    },
+                    TransactionSplitInput {
+                        uuid: None,
+                        category_id: Some(food),
+                        amount_cents: -4_000,
+                        note: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        let file = vault
+            .export_booking_csv(BookingCsvRequest {
+                filter: BookingFilter {
+                    account_ids: vec![account],
+                    ..Default::default()
+                },
+                columns: ExportCsvColumns {
+                    category: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let lines: Vec<_> = file.text.lines().collect();
+        assert_eq!(lines.len(), 4, "{file:?}");
+        let has =
+            |name: &str, cell: &str| lines.iter().any(|l| l.contains(name) && l.contains(cell));
+        assert!(
+            has("Wochenmarkt", ";Essen › Lebensmittel;-60,00;"),
+            "{file:?}"
+        );
+        assert!(has("Wochenmarkt", ";Essen;-40,00;"), "{file:?}");
+        assert!(has("Bäckerei", ";Essen › Lebensmittel;-20,00;"), "{file:?}");
+    }
+
+    #[test]
     fn csv_formula_guard_and_escaping() {
         assert_eq!(csv_text("-2+3"), "'-2+3");
         assert_eq!(csv_text("=SUM(A1)"), "'=SUM(A1)");
@@ -680,6 +806,8 @@ mod tests {
             day_balance_cents: Some(1_000_000),
             balance_cents: Some(2_500),
             parts: Vec::new(),
+            value_date: "2025-03-03".into(),
+            bank: "Hausbank".into(),
         };
         let line = ExportCsvBalanceLine {
             name: "=HYPERLINK(\"x\")".into(),
@@ -694,6 +822,8 @@ mod tests {
             running_balance: true,
             iban: true,
             tags: true,
+            value_date: false,
+            bank: false,
         };
         let csv = export_csv(vec![row.clone()], all, vec![line]);
         assert!(csv.starts_with('\u{FEFF}'));
@@ -726,6 +856,8 @@ mod tests {
             day_balance_cents: None,
             balance_cents: None,
             parts: Vec::new(),
+            value_date: String::new(),
+            bank: String::new(),
         };
         let line = ExportCsvBalanceLine {
             name: "Giro".into(),
@@ -742,6 +874,164 @@ mod tests {
         assert!(
             csv.contains("'=1+1;Giro;Laden;\"'=HYPERLINK(\"\"http://x.invalid\"\",\"\"a\"\")\";"),
             "{csv}"
+        );
+    }
+
+    /// #2400: "Wertstellung" and "Bank" columns; both come from bank data
+    /// unchecked, so they get the formula guard too.
+    #[test]
+    fn csv_value_date_and_bank_columns() {
+        let row = |value_date: &str, bank: &str| ExportCsvRow {
+            date: "2025-03-02".into(),
+            account_name: "Giro".into(),
+            counterparty: "Laden".into(),
+            counterparty_iban: String::new(),
+            purpose: "Einkauf".into(),
+            category: String::new(),
+            note: String::new(),
+            tags: String::new(),
+            amount_cents: -4_599,
+            currency: "EUR".into(),
+            day_balance_cents: None,
+            balance_cents: None,
+            parts: Vec::new(),
+            value_date: value_date.into(),
+            bank: bank.into(),
+        };
+        let cols = ExportCsvColumns {
+            value_date: true,
+            bank: true,
+            ..Default::default()
+        };
+        let csv = export_csv(
+            vec![
+                row("2025-03-03", "Hausbank"),
+                row("=1+1", "=Bank"),
+                row("+2+3", "+Bank"),
+                row("-4+5", "-Bank"),
+                row("@now", "@Bank"),
+            ],
+            cols,
+            vec![],
+        );
+        assert_eq!(
+            csv,
+            concat!(
+                "\u{FEFF}Datum;Wertstellung;Konto;Bank;Name;Verwendungszweck;Betrag;Währung\r\n",
+                "2025-03-02;2025-03-03;Giro;Hausbank;Laden;Einkauf;-45,99;EUR\r\n",
+                "2025-03-02;'=1+1;Giro;'=Bank;Laden;Einkauf;-45,99;EUR\r\n",
+                "2025-03-02;'+2+3;Giro;'+Bank;Laden;Einkauf;-45,99;EUR\r\n",
+                "2025-03-02;'-4+5;Giro;'-Bank;Laden;Einkauf;-45,99;EUR\r\n",
+                "2025-03-02;'@now;Giro;'@Bank;Laden;Einkauf;-45,99;EUR\r\n",
+            )
+        );
+    }
+
+    /// #2400: "Bank" comes from `accounts.bank_name`, else from the live
+    /// connection's display name; "Wertstellung" is cut to the date (10 chars).
+    #[test]
+    fn booking_csv_bank_column_and_value_date() {
+        use crate::offline::ManualBookingSetup;
+        use crate::{AccountKind, Vault};
+        let dir = crate::test_support::TempDir::new("csv-bank-value-date");
+        let vault = Vault::open(dir.join("v.db").display().to_string(), vec![7; 32]).unwrap();
+        let giro = vault
+            .create_offline_account("Giro".into(), AccountKind::Cash, "EUR".into(), 0)
+            .unwrap();
+        let spar = vault
+            .create_offline_account("Spar".into(), AccountKind::Cash, "EUR".into(), 0)
+            .unwrap();
+        let save = |account, counterparty: &str, amount_cents: i64| {
+            vault
+                .save_manual_booking(
+                    account,
+                    None,
+                    ManualBookingSetup {
+                        booking_date: "2025-03-04".into(),
+                        amount_cents,
+                        counterparty: counterparty.into(),
+                        purpose: String::new(),
+                        category_id: None,
+                        note: String::new(),
+                    },
+                )
+                .unwrap()
+        };
+        let giro_booking = save(giro, "Kassenprobe", -1_500);
+        let spar_booking = save(spar, "Zinsen", 1_500);
+        {
+            let db = vault.db().unwrap();
+            db.execute(
+                "UPDATE accounts SET bank_name = ' Sparkasse ' WHERE id = ?1",
+                rusqlite::params![giro],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO bank_connections(id, connector, display_name)
+                 VALUES (7, 'fints:10010010', ' Volksbank ')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE accounts SET connection_id = 7 WHERE id = ?1",
+                rusqlite::params![spar],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE transactions SET value_date = '2025-03-05T12:34:56+01:00'
+                 WHERE id IN (?1, ?2)",
+                rusqlite::params![giro_booking, spar_booking],
+            )
+            .unwrap();
+        }
+        let file = vault
+            .export_booking_csv(BookingCsvRequest {
+                columns: ExportCsvColumns {
+                    value_date: true,
+                    bank: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let lines: Vec<&str> = file.text.lines().collect();
+        assert_eq!(lines.len(), 3, "{file:?}");
+        assert_eq!(
+            lines[0],
+            "\u{FEFF}Datum;Wertstellung;Konto;Bank;Name;Verwendungszweck;Betrag;Währung"
+        );
+        assert!(
+            lines.contains(&"2025-03-04;2025-03-05;Giro;Sparkasse;Kassenprobe;;-15,00;EUR"),
+            "{file:?}"
+        );
+        assert!(
+            lines.contains(&"2025-03-04;2025-03-05;Spar;Volksbank;Zinsen;;15,00;EUR"),
+            "{file:?}"
+        );
+    }
+
+    /// Front ends without UniFFI (Linux) send column sets as JSON that predate
+    /// the "Wertstellung"/"Bank" switches; they must still decode, both off.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn export_csv_columns_json_without_new_flags_decodes() {
+        let columns: ExportCsvColumns = serde_json::from_str(
+            r#"{"category":true,"note":false,"daily_balance":false,
+            "running_balance":true,"iban":false,"tags":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            columns,
+            ExportCsvColumns {
+                category: true,
+                note: false,
+                daily_balance: false,
+                running_balance: true,
+                iban: false,
+                tags: false,
+                value_date: false,
+                bank: false,
+            }
         );
     }
 }

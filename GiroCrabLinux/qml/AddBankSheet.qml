@@ -30,7 +30,8 @@ Sheet {
     function search(q, limit) { return AppModel.core("search_banks", { query: q, live_psd2: [], per_group_limit: limit || 12 }) }
     readonly property bool searching: query.trim() !== ""
     readonly property var results: searching ? search(query) : []
-    function key(s) { return s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") }
+    /// AddBankAssistant.swift › key: letters and digits only (QJSEngine has no `\p{L}`, #2855).
+    function key(s) { return BookingDetails.normalized(s) }
     function loadPopular() {
         popular = popularNames.map(name => {
             const k = key(name)
@@ -458,7 +459,11 @@ Sheet {
             spacing: 10
             readonly property string kind: sheet.selected.connector
             readonly property var d: AppModel.descriptor(kind)
-            readonly property bool loginRequired: ["Comdirect", "TradeRepublic", "Advanzia", "VolksbankKasselGoettingen", "Direkt1822", "FinTsGeneric"].indexOf(kind) >= 0
+            // KindAddForm.loginRequired: these connectors refuse to sign in without it
+            // (customer number, user name, token, API key)
+            readonly property bool loginRequired: ["Comdirect", "TradeRepublic", "Advanzia", "VolksbankKasselGoettingen", "Direkt1822", "FinTsGeneric", "AlteLeipziger",
+                                                   "HanseaticBank", "Easybank", "Ibkr", "Trading212", "Kontist", "VolkswagenBank", "Uberspace", "FordMoney",
+                                                   "OpelDirektbank", "Bhw", "Monefit", "GoAndGrow", "AyvensBank", "BwBankCard"].indexOf(kind) >= 0
             readonly property bool canAdd: !loginRequired || login.text.trim() !== ""
             function commit() {
                 AppModel.addConnection(kind, kind === "TradeRepublic" ? AppModel.core("normalize_phone_number", { input: login.text }) : login.text)

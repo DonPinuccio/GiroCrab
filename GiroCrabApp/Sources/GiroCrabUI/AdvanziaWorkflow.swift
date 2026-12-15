@@ -18,6 +18,7 @@ final class AdvanziaWorkflow {
     private let pin: VaultPin
     private let statementAccount: Int64?
     private let months: UInt8
+    private let refreshAccountID: Int64?
     private let makeSession: @MainActor (AdvanziaProfile, VaultPin, String?) -> any AdvanziaSessionDriving
     private let keychain: AdvanziaKeychainClient
     private var initialPassword: String?
@@ -31,9 +32,10 @@ final class AdvanziaWorkflow {
     private var previousAuthentication = AdvanziaAuthentication.loading
     var candidates: [Account] {
         let legacy = session?.profile.legacyAccountId
+        let kind = session?.profile.portalKind.accountKind ?? .creditCard
         return model?.accountsByID.values.filter {
             if let legacy { return $0.id == legacy && $0.connectionId == connection.id }
-            return $0.kind == .creditCard && $0.connectionId == nil && $0.currency == "EUR" && !$0.isArchived
+            return $0.kind == kind && $0.connectionId == nil && $0.currency == "EUR" && !$0.isArchived
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } ?? []
     }
     var needsAccountChoice: Bool { statementAccount == nil && session?.profile.hasAccount == false && target < 0 }
@@ -43,13 +45,14 @@ final class AdvanziaWorkflow {
 
     init(connection: BankConnection, model: AppModel, pin: VaultPin,
          password: String? = nil, statementAccount: Int64? = nil, months: UInt8 = 0,
-         keychain: AdvanziaKeychainClient = .system,
+         refreshAccountID: Int64? = nil, keychain: AdvanziaKeychainClient = .system,
          makeSession: @escaping @MainActor (AdvanziaProfile, VaultPin, String?) -> any AdvanziaSessionDriving = {
              AdvanziaBrowserSession(profile: $0, pin: $1, savedPassword: $2)
          }) {
         self.connection = connection; self.model = model; self.pin = pin
         self.initialPassword = password
         self.statementAccount = statementAccount; self.months = months
+        self.refreshAccountID = refreshAccountID
         self.keychain = keychain; self.makeSession = makeSession
     }
     func start() {
@@ -59,7 +62,16 @@ final class AdvanziaWorkflow {
     private func run() async {
         do {
             let id = connection.id
-            let profile = try await pin.run { try $0.advanziaProfile(connectionId: id) }
+            let refreshAccountID = refreshAccountID
+            let profile = try await pin.run { vault in
+                let profile = try vault.advanziaProfile(connectionId: id)
+                if let refreshAccountID {
+                    guard profile.hasAccount, profile.bankAccountId != nil, !profile.portalKind.isSavings,
+                          AppModel.refreshableAdvanziaCard(refreshAccountID, connectionID: id, in: try vault.listAccounts())
+                    else { throw AdvanziaBrowserError(code: "ACCOUNT") }
+                }
+                return profile
+            }
             let keychain = keychain, profileID = profile.profileId
             let password: String?
             do {
@@ -82,6 +94,7 @@ final class AdvanziaWorkflow {
                 try await Task.sleep(for: .seconds(1))
             }
         } catch is CancellationError { }
+        catch let e as AdvanziaBrowserError { fail(AdvanziaSecurity.errorMessage(e.code)) }
         catch { fail(String(localized: "Advanzia konnte nicht vorbereitet werden. Bitte den Abruf erneut starten.")) }
         if !stopped && !active { cancel() }
     }
@@ -175,20 +188,31 @@ final class AdvanziaWorkflow {
         phase = .importing; error = nil
         if !showBrowser { showPrompt = false }
         do {
+            if refreshAccountID != nil,
+               session.profile.bankAccountId == nil || session.profile.bankAccountId != session.accountID {
+                throw AdvanziaBrowserError(code: "ACCOUNT")
+            }
             let capture = try await session.collect()
             try Task.checkCancellation()
             guard active, let account = session.accountID else { throw AdvanziaBrowserError(code: "ACCOUNT") }
             let id = connection.id, profileID = session.profile.profileId
             let selected: Int64? = !session.profile.hasAccount && target > 0 ? target : nil
-            let summary = try await pin.run { try $0.importAdvanziaCapture(connectionId: id,
-                bankAccountId: account, profileId: profileID, jsonBodies: capture.bodies,
-                balanceJsonNumber: capture.balance, targetAccountId: selected) }
+            let summary: SyncSummary
+            if let details = capture.details, let transactions = capture.transactions {
+                summary = try await pin.run { try $0.importAdvanziaTagesgeldCapture(connectionId: id,
+                    bankAccountId: account, profileId: profileID, detailsJson: details,
+                    transactionsJson: transactions, targetAccountId: selected) }
+            } else {
+                summary = try await pin.run { try $0.importAdvanziaCapture(connectionId: id,
+                    bankAccountId: account, profileId: profileID, jsonBodies: capture.bodies,
+                    balanceJsonNumber: capture.balance, targetAccountId: selected) }
+            }
             await model?.advanziaDidImport(pin: pin)
             guard active, !Task.isCancelled else { return }
             let note = String(localized: "Advanzia: \(Int(summary.accountsUpdated)) Konten aktualisiert, \(Int(summary.transactionsImported)) neue Buchungen.")
             await finishStatements(session, after: note)
         } catch is CancellationError { }
-        catch let e as AdvanziaBrowserError { fail(AdvanziaSecurity.errorMessage(e.code)) }
+        catch let e as AdvanziaBrowserError { fail(AdvanziaSecurity.errorMessage(e.code, portal: session.profile.portalKind)) }
         catch let e as CoreError {
             if case .InvalidInput(let message) = e { fail(message) }
             else { fail(String(localized: "Advanzia-Import abgebrochen. Bitte Konto-Zuordnung und Umsatzdaten prüfen; es wurden keine unvollständigen Daten übernommen.")) }
@@ -213,20 +237,21 @@ final class AdvanziaWorkflow {
         do {
             if let browser = session.portal, let account = session.accountID {
                 let id = connection.id, profile = session.profile.profileId
+                let portal = session.profile.portalKind
                 let target = statementAccount, period: UInt8 = note == nil ? months : 24
                 let enabled = try await pin.run { try $0.advanziaStatementsEnabled(connectionId: id,
                     bankAccountId: account, profileId: profile, targetAccountId: target) }
                 guard active, !Task.isCancelled else { return }
                 if enabled {
                     attempted = true
-                    let listing = try await AdvanziaBrowserSession.statementResponse(browser: browser, account: account)
+                    let listing = try await AdvanziaBrowserSession.statementResponse(browser: browser, account: account, portal: portal)
                     let pending = try await pin.run { try $0.pendingAdvanziaStatements(connectionId: id,
                         bankAccountId: account, profileId: profile, targetAccountId: target, listing: listing, months: period) }
                     for (index, statement) in pending.enumerated() {
                         guard active, !Task.isCancelled else { return }
                         do {
                             let bytes = try await AdvanziaBrowserSession.statementResponse(browser: browser,
-                                account: account, document: statement.id)
+                                account: account, document: statement.id, portal: portal)
                             guard active, !Task.isCancelled else { return }
                             let stored = try await pin.run { try $0.importAdvanziaStatement(connectionId: id,
                                 bankAccountId: account, profileId: profile, targetAccountId: target, statement: statement,
@@ -273,7 +298,8 @@ final class AdvanziaWorkflow {
     func restart() {
         guard let model else { return }
         cancel()
-        model.startAdvanzia(connection, statementAccount: statementAccount, months: months)
+        model.startAdvanzia(connection, statementAccount: statementAccount, months: months,
+                            refreshAccountID: refreshAccountID)
     }
     func cancel() {
         guard !stopped else { return }

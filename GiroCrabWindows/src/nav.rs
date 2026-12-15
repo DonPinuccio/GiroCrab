@@ -124,6 +124,76 @@ pub fn booking_filter(target: Target) -> BookingFilter {
     f
 }
 
+/// What a right-clicked sidebar row exports (#2400): the row's label, the account ids
+/// behind it and the archived ones among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportScope {
+    pub label: String,
+    pub ids: Vec<i64>,
+    /// Archived account ids within `ids` (empty = none): the export's "Archivierte
+    /// Konten einbeziehen" switch drops them when it is off.
+    pub archived: Vec<i64>,
+}
+
+/// A right-clicked sidebar row's export scope (#2400): a single account, a group header
+/// of the active mode (user group, bank, account type, "Ohne Gruppe") or "Alle Konten".
+/// `None` = the row exports nothing (Neue Umsätze, Vermögen, Kategorien, sections) or no
+/// longer exists. Rows resolve as in an unfiltered sidebar: folding and the search box do
+/// not narrow the scope.
+pub fn export_scope(
+    key: &str,
+    accounts: &[Account],
+    groups: &[UserGroup],
+    mode: GroupMode,
+) -> Option<ExportScope> {
+    let scope_of = |label: String, members: &[&Account]| ExportScope {
+        label,
+        ids: members.iter().map(|a| a.id).collect(),
+        archived: members
+            .iter()
+            .filter(|a| a.archived_unix.is_some())
+            .map(|a| a.id)
+            .collect(),
+    };
+    match Target::parse(key) {
+        Some(Target::AllAccounts) => Some(scope_of(
+            "Alle Konten".into(),
+            &accounts.iter().collect::<Vec<_>>(),
+        )),
+        Some(Target::Account(id)) => accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| scope_of(a.name.clone(), &[a])),
+        _ => {
+            // group header of the active mode: `toggle:g:<uuid>` or `toggle:g:<label>`
+            let id = key.strip_prefix("toggle:g:")?;
+            let visible: Vec<&Account> = accounts.iter().collect();
+            let rows = grouped(&visible, groups, mode);
+            for (gi, (label, group, members)) in rows.iter().enumerate() {
+                let gid = match group {
+                    Some(g) => g.uuid.as_str(),
+                    None => label.trim(),
+                };
+                if gid != id {
+                    continue;
+                }
+                // like the row's sum: the group's accounts plus those of its sub-groups
+                let depth = 1 + (label.len() - label.trim_start().len()) as i32 / 2;
+                let mut all: Vec<&Account> = members.clone();
+                for (sub_label, _, sub_members) in rows[gi + 1..].iter() {
+                    let sub_depth = 1 + (sub_label.len() - sub_label.trim_start().len()) as i32 / 2;
+                    if sub_depth <= depth {
+                        break;
+                    }
+                    all.extend(sub_members.iter().copied());
+                }
+                return Some(scope_of(label.trim().to_string(), &all));
+            }
+            None
+        }
+    }
+}
+
 /// Row kinds as Slint sees them (`SideRow.kind`).
 pub mod kind {
     pub const ITEM: i32 = 0;
@@ -263,18 +333,28 @@ fn grouped<'a, 'g>(
     let mut out: Vec<Group<'a, 'g>> = Vec::new();
     match mode {
         GroupMode::Groups => {
-            for g in groups {
-                let members: Vec<_> = accounts
+            let direct: Vec<Vec<&'a Account>> = groups
+                .iter()
+                .map(|g| {
+                    accounts
+                        .iter()
+                        .copied()
+                        .filter(|a| match &a.user_group_uuid {
+                            Some(u) => *u == g.uuid && !g.is_ungrouped,
+                            None => g.is_ungrouped,
+                        })
+                        .collect()
+                })
+                .collect();
+            for (i, g) in groups.iter().enumerate() {
+                let has_descendant_members = groups[i + 1..]
                     .iter()
-                    .copied()
-                    .filter(|a| match &a.user_group_uuid {
-                        Some(u) => *u == g.uuid && !g.is_ungrouped,
-                        None => g.is_ungrouped,
-                    })
-                    .collect();
-                if !members.is_empty() {
+                    .enumerate()
+                    .take_while(|(_, sub)| sub.depth > g.depth)
+                    .any(|(off, _)| !direct[i + 1 + off].is_empty());
+                if !direct[i].is_empty() || has_descendant_members {
                     let pad = "  ".repeat(g.depth as usize);
-                    out.push((format!("{pad}{}", g.name), Some(g), members));
+                    out.push((format!("{pad}{}", g.name), Some(g), direct[i].clone()));
                 }
             }
             // Accounts of a group the list does not know still show up.
@@ -292,30 +372,18 @@ fn grouped<'a, 'g>(
             }
         }
         GroupMode::Banks => {
-            let mut banks: Vec<String> = accounts
-                .iter()
-                .map(|a| {
-                    if a.bank_name.trim().is_empty() {
-                        "Sonstige".to_string()
-                    } else {
-                        a.bank_name.clone()
-                    }
-                })
-                .collect();
+            fn bank_key(a: &Account) -> &str {
+                let name = a.bank_name.trim();
+                if name.is_empty() { "Sonstige" } else { name }
+            }
+            let mut banks: Vec<String> = accounts.iter().map(|a| bank_key(a).to_string()).collect();
             banks.sort_by_key(|b| b.to_lowercase());
             banks.dedup();
             for b in banks {
                 let members = accounts
                     .iter()
                     .copied()
-                    .filter(|a| {
-                        let name = if a.bank_name.trim().is_empty() {
-                            "Sonstige"
-                        } else {
-                            a.bank_name.as_str()
-                        };
-                        name == b
-                    })
+                    .filter(|a| bank_key(a) == b)
                     .collect();
                 out.push((b, None, members));
             }
@@ -443,22 +511,33 @@ fn build_with(
             .iter()
             .filter(|a| account_matches(a, input.query))
             .collect();
-        for (label, group, members) in grouped(&visible, input.user_groups, input.mode) {
-            let gid = format!("g:{}", label.trim());
-            let mut head = SideRow::new(kind::GROUP, format!("toggle:{gid}"), label.trim());
-            head.depth = 1 + (label.len() - label.trim_start().len()) as i32 / 2;
-            // A search shows every match, folded or not.
-            head.fold = if input.query.trim().is_empty() && folded(&gid) {
-                2
-            } else {
-                1
+        let grouped_rows = grouped(&visible, input.user_groups, input.mode);
+        let searching = !input.query.trim().is_empty();
+        let mut skip_group_below: Option<i32> = None;
+        for (gi, (label, group, members)) in grouped_rows.iter().enumerate() {
+            let gid = match group {
+                Some(g) => format!("g:{}", g.uuid),
+                None => format!("g:{}", label.trim()),
             };
+            let depth = 1 + (label.len() - label.trim_start().len()) as i32 / 2;
+            if let Some(d) = skip_group_below {
+                if depth > d {
+                    continue;
+                }
+                skip_group_below = None;
+            }
+            let mut head = SideRow::new(kind::GROUP, format!("toggle:{gid}"), label.trim());
+            head.depth = depth;
+            // A search shows every match, folded or not.
+            head.fold = if !searching && folded(&gid) { 2 } else { 1 };
             let is_folded = head.fold == 2;
+            if is_folded {
+                skip_group_below = Some(depth);
+            }
             // group figures are overall money sums (#337): only effectively
             // included accounts count; every account row stays visible.
             // One sum per currency, other currencies alphabetically, EUR last,
             // like the core's group balances (#1844)
-            let searching = !input.query.trim().is_empty();
             // an excluded user group keeps its own sum: its accounts count by
             // their own switch, like the core's `sum_own` (#1100, #1844)
             let own_rule = group.is_some_and(|g| !g.in_total);
@@ -470,8 +549,9 @@ fn build_with(
                 }
             };
             // user groups without a search take the core's balances, which
-            // include the counted subgroups; a search sums only the matches,
-            // bank and account-type headers always sum their members
+            // include the counted subgroups; a search sums matching accounts
+            // across this group and its visible subgroups; bank and account-type
+            // headers always sum their members.
             let core = group.filter(|_| !searching);
             let mut totals: Vec<(String, i64)> = if let Some(g) = core {
                 g.balances
@@ -482,7 +562,17 @@ fn build_with(
                 let mut sums: std::collections::BTreeMap<String, i64> =
                     std::collections::BTreeMap::new();
                 // no currency counts as EUR, codes upper case, like the core (#2154)
-                for a in members.iter().filter(|a| counts(a)) {
+                let subtree_members = members.iter().copied().chain(
+                    grouped_rows[gi + 1..]
+                        .iter()
+                        .take_while(|(sub_label, _, _)| {
+                            let sub_depth =
+                                1 + (sub_label.len() - sub_label.trim_start().len()) as i32 / 2;
+                            sub_depth > depth
+                        })
+                        .flat_map(|(_, _, sub_members)| sub_members.iter().copied()),
+                );
+                for a in subtree_members.filter(|a| counts(a)) {
                     let code = if a.currency.is_empty() {
                         "EUR".to_string()
                     } else {
@@ -641,6 +731,75 @@ pub fn category_fold_id(key: &str) -> Option<String> {
     }
 }
 
+/// Fold ids toggled by clicking `id`; with `recursive` (Alt-click), includes
+/// every collapsible descendant under that section, group or category.
+pub fn fold_targets(
+    id: &str,
+    accounts: &[Account],
+    user_groups: &[UserGroup],
+    categories: &[Category],
+    mode: GroupMode,
+    recursive: bool,
+) -> Vec<String> {
+    if !recursive {
+        return vec![id.to_string()];
+    }
+    let mut out = vec![id.to_string()];
+    if id == "accounts" {
+        let refs: Vec<&Account> = accounts.iter().collect();
+        for (label, group, _) in grouped(&refs, user_groups, mode) {
+            match group {
+                Some(g) => out.push(format!("g:{}", g.uuid)),
+                None => out.push(format!("g:{}", label.trim())),
+            }
+        }
+    } else if id == "categories" {
+        for (i, c) in categories.iter().enumerate() {
+            if categories.get(i + 1).is_some_and(|n| n.depth > c.depth) {
+                out.push(format!("c:{}", c.id));
+            }
+        }
+    } else if let Some(cid_str) = id.strip_prefix("c:")
+        && let Ok(cid) = cid_str.parse::<i64>()
+        && let Some(start) = categories.iter().position(|c| c.id == cid)
+    {
+        let base_depth = categories[start].depth;
+        for (offset, c) in categories[start + 1..].iter().enumerate() {
+            if c.depth <= base_depth {
+                break;
+            }
+            let idx = start + 1 + offset;
+            if categories.get(idx + 1).is_some_and(|n| n.depth > c.depth) {
+                out.push(format!("c:{}", c.id));
+            }
+        }
+    } else if let Some(guuid) = id.strip_prefix("g:")
+        && mode == GroupMode::Groups
+        && let Some(start) = user_groups.iter().position(|g| g.uuid == guuid)
+    {
+        let base_depth = user_groups[start].depth;
+        for g in &user_groups[start + 1..] {
+            if g.depth <= base_depth {
+                break;
+            }
+            out.push(format!("g:{}", g.uuid));
+        }
+    }
+    out
+}
+
+/// Applies a fold toggle driven by `id`'s current state to every id in `targets`.
+pub fn apply_fold(folded: &mut HashSet<String>, id: &str, targets: &[String]) {
+    let should_fold = !folded.contains(id);
+    for t in targets {
+        if should_fold {
+            folded.insert(t.clone());
+        } else {
+            folded.remove(t);
+        }
+    }
+}
+
 /// Moves category `id` by `delta` places (`-1` up, `+1` down) among its siblings, i.e. the
 /// categories with the same parent. `order` is the tree order as `(id, parent_id)`. Returns the
 /// parent and the complete new sibling order for `reorder_categories`; `None` for an unknown id,
@@ -718,6 +877,7 @@ pub(crate) mod testing {
             bank_name: bank.into(),
             owner: String::new(),
             iban: format!("DE00{id}"),
+            iban_editable: false,
             account_number: String::new(),
             currency: "EUR".into(),
             kind,
@@ -730,9 +890,11 @@ pub(crate) mod testing {
             new_count: 0,
             initial_balance_cents: None,
             credit_limit_cents: None,
+            available_credit_cents: None,
             user_group_uuid: None,
             include_in_total: true,
             in_total: true,
+            in_history: true,
             color_hex: String::new(),
             archived_unix: None,
             access_revoked: false,
@@ -859,6 +1021,75 @@ mod tests {
         assert_eq!(GroupMode::from_index(1), GroupMode::Banks);
         assert_eq!(GroupMode::from_index(2), GroupMode::Kind);
         assert_eq!(GroupMode::from_index(9), GroupMode::Groups);
+    }
+
+    #[test]
+    fn export_scope_resolves_the_right_clicked_row() {
+        let mut giro = account(1, "Giro", "Zeta Bank", AccountKind::Checking, 1);
+        giro.user_group_uuid = Some("u1".into());
+        let mut alt = account(2, "Altes Giro", "Zeta Bank", AccountKind::Checking, 2);
+        alt.archived_unix = Some(1);
+        let tagesgeld = account(3, "Tagesgeld", "alpha Bank", AccountKind::Savings, 3);
+        let mut spar = account(4, "Sparplan", "alpha Bank", AccountKind::Savings, 4);
+        spar.user_group_uuid = Some("u2".into());
+        let cash = account(5, "Bargeld", "", AccountKind::Cash, 5);
+        let accounts = [giro, alt, tagesgeld, spar, cash];
+        let mut ohne = user_group("", "Ohne Gruppe", None, 0, true, &[]);
+        ohne.is_ungrouped = true;
+        let groups = [
+            user_group("u1", "Alltag", None, 0, true, &[]),
+            user_group("u2", "Sparen", Some("u1"), 1, true, &[]),
+            ohne,
+        ];
+
+        // single account: a right-clicked archived one exports itself
+        let a = export_scope("acct:2", &accounts, &groups, GroupMode::Groups).unwrap();
+        assert_eq!(a.label, "Altes Giro");
+        assert_eq!(a.ids, vec![2]);
+        assert_eq!(a.archived, vec![2]);
+
+        // user group folder: its accounts plus the sub-group's
+        let g = export_scope("toggle:g:u1", &accounts, &groups, GroupMode::Groups).unwrap();
+        assert_eq!(g.label, "Alltag");
+        assert_eq!(g.ids, vec![1, 4]);
+        assert!(g.archived.is_empty());
+
+        // "Ohne Gruppe" (empty uuid of the trailing entry)
+        let o = export_scope("toggle:g:", &accounts, &groups, GroupMode::Groups).unwrap();
+        assert_eq!(o.label, "Ohne Gruppe");
+        assert_eq!(o.ids, vec![2, 3, 5]);
+
+        // bank group
+        let b = export_scope("toggle:g:Zeta Bank", &accounts, &groups, GroupMode::Banks).unwrap();
+        assert_eq!(b.label, "Zeta Bank");
+        assert_eq!(b.ids, vec![1, 2]);
+        assert_eq!(b.archived, vec![2]);
+
+        // account-type group
+        let k = export_scope("toggle:g:Sparkonten", &accounts, &groups, GroupMode::Kind).unwrap();
+        assert_eq!(k.label, "Sparkonten");
+        assert_eq!(k.ids, vec![3, 4]);
+
+        // "Alle Konten": every account, the archived one flagged
+        let all = export_scope("all", &accounts, &groups, GroupMode::Groups).unwrap();
+        assert_eq!(all.label, "Alle Konten");
+        assert_eq!(all.ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(all.archived, vec![2]);
+
+        // rows without accounts export nothing
+        for key in [
+            "new",
+            "wealth",
+            "cat:3",
+            "toggle:accounts",
+            "toggle:g:missing",
+            "acct:99",
+        ] {
+            assert!(
+                export_scope(key, &accounts, &groups, GroupMode::Groups).is_none(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -1286,5 +1517,142 @@ mod tests {
             let id = toggle_id(&r.key).unwrap();
             assert!(is_sidebar_section_pinned(id), "{}", r.key);
         }
+    }
+
+    #[test]
+    fn recursive_fold_targets_cover_nested_groups_and_categories() {
+        let mut parent = UserGroup {
+            uuid: "u-parent".into(),
+            name: "Girokonto".into(),
+            sf_symbol: "folder".into(),
+            color_hex: String::new(),
+            sort_order: 0,
+            include_in_total: true,
+            in_total: true,
+            is_ungrouped: false,
+            balance_cents: 0,
+            balances: Vec::new(),
+            accounts: Vec::new(),
+            parent_uuid: None,
+            depth: 0,
+        };
+        let child = UserGroup {
+            uuid: "u-child".into(),
+            name: "Sparkasse".into(),
+            parent_uuid: Some("u-parent".into()),
+            depth: 1,
+            ..parent.clone()
+        };
+        let sibling = UserGroup {
+            uuid: "u-sib".into(),
+            name: "Depot".into(),
+            parent_uuid: None,
+            depth: 0,
+            ..parent.clone()
+        };
+        parent.name = "Girokonto".into();
+        let groups = [parent, child, sibling];
+
+        // Container-only parent (no direct accounts) + subgroup with account:
+        let mut a2 = testing::account(2, "Konto B", "Bank", AccountKind::Checking, 200);
+        a2.user_group_uuid = Some("u-child".into());
+        let mut a3 = testing::account(3, "Depot C", "Bank", AccountKind::Brokerage, 300);
+        a3.user_group_uuid = Some("u-sib".into());
+        let accounts = [a2, a3];
+
+        // Alt-click on Girokonto (keyed by UUID) folds Girokonto AND Sparkasse, leaving Depot untouched.
+        let targets = fold_targets(
+            "g:u-parent",
+            &accounts,
+            &groups,
+            &[],
+            GroupMode::Groups,
+            true,
+        );
+        assert_eq!(targets, vec!["g:u-parent", "g:u-child"]);
+        let mut folded = HashSet::new();
+        apply_fold(&mut folded, "g:u-parent", &targets);
+        assert!(folded.contains("g:u-parent"));
+        assert!(folded.contains("g:u-child"));
+        assert!(!folded.contains("g:u-sib"));
+
+        // build() shows container-only parent and hides its subgroup when folded.
+        let mut inp = input(&accounts, &[], &folded, GroupMode::Groups, "");
+        inp.user_groups = &groups;
+        let built = build(&inp, &money);
+        assert!(built.iter().any(|r| r.key == "toggle:g:u-parent"));
+        assert!(!built.iter().any(|r| r.key == "toggle:g:u-child"));
+
+        // Normal reopen of Girokonto shows Sparkasse header, still collapsed!
+        let single = fold_targets(
+            "g:u-parent",
+            &accounts,
+            &groups,
+            &[],
+            GroupMode::Groups,
+            false,
+        );
+        apply_fold(&mut folded, "g:u-parent", &single);
+        assert!(!folded.contains("g:u-parent"));
+        assert!(folded.contains("g:u-child"));
+        let mut inp2 = input(&accounts, &[], &folded, GroupMode::Groups, "");
+        inp2.user_groups = &groups;
+        let built2 = build(&inp2, &money);
+        assert!(
+            built2
+                .iter()
+                .any(|r| r.key == "toggle:g:u-child" && r.fold == 2)
+        );
+        assert!(!built2.iter().any(|r| r.key == "acct:2"));
+
+        // Search retains container-only parent with summed matching descendant balance (200 ct).
+        let mut inp_search = input(&accounts, &[], &folded, GroupMode::Groups, "Konto B");
+        inp_search.user_groups = &groups;
+        let built_search = build(&inp_search, &money);
+        let parent_row = built_search
+            .iter()
+            .find(|r| r.key == "toggle:g:u-parent")
+            .expect("container parent shown during search");
+        assert_eq!(parent_row.amount, money(200, "EUR"));
+        assert_eq!(
+            built_search.iter().filter(|r| r.key == "acct:2").count(),
+            1,
+            "descendant account rendered only once under its direct group"
+        );
+
+        // Nested categories: Alt-click on root branch covers branch descendants only (not leaves).
+        let cats = [
+            category(1, None, "Ausgaben", 0, 0),
+            category(2, Some(1), "Wohnen", 1, 0),
+            category(3, Some(2), "Miete", 2, 0),
+            category(4, None, "Einnahmen", 0, 0),
+        ];
+        let cat_targets = fold_targets("c:1", &[], &[], &cats, GroupMode::Groups, true);
+        assert_eq!(cat_targets, vec!["c:1", "c:2"]);
+        let all_cat_targets = fold_targets("categories", &[], &[], &cats, GroupMode::Groups, true);
+        assert_eq!(all_cat_targets, vec!["categories", "c:1", "c:2"]);
+    }
+
+    #[test]
+    fn padded_bank_names_normalize_into_one_distinct_scope() {
+        let mut padded = account(1, "Giro A", " Bank", AccountKind::Checking, 0);
+        padded.bank_name = " Bank".into();
+        let plain = account(2, "Giro B", "Bank", AccountKind::Checking, 0);
+        let accounts = [padded, plain];
+
+        // Sidebar rows collapse `" Bank"` and `"Bank"` into a single `"Bank"` header.
+        let folded = HashSet::new();
+        let built = build(
+            &input(&accounts, &[], &folded, GroupMode::Banks, ""),
+            &money,
+        );
+        let bank_headers: Vec<_> = built.iter().filter(|r| r.key == "toggle:g:Bank").collect();
+        assert_eq!(bank_headers.len(), 1);
+
+        // Export scope for `toggle:g:Bank` includes both accounts.
+        let scope = export_scope("toggle:g:Bank", &accounts, &[], GroupMode::Banks)
+            .expect("normalized bank scope");
+        assert_eq!(scope.label, "Bank");
+        assert_eq!(scope.ids, vec![1, 2]);
     }
 }

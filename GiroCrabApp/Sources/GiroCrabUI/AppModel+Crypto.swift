@@ -22,8 +22,12 @@ extension AppModel {
     /// "Position hinzufügen …" is.
     func cryptoAccountCreated(_ id: Int64) {
         reloadAccounts()
-        depotTab = .positions
+        // one visit: not the new account on the previous depot's tab first
+        isNavigatingHistory = true
         sidebarSelection = .account(id)
+        depotTab = .positions
+        isNavigatingHistory = false
+        noteNavigation()
     }
 
     /// A position was added, changed or removed: the depot view and every total that shows it reload.
@@ -55,6 +59,28 @@ extension AppModel {
             } catch {
                 if self.isCurrent(pin) { self.toast = describe(error) }
             }
+        }
+    }
+
+    /// "Fehlende Kurse nachladen": loads the daily prices of the gaps of a crypto depot; the outcome
+    /// shows as a toast. nil: locked, swapped meanwhile or failed.
+    func backfillCryptoHistory(accountId: Int64) async -> CryptoBackfill? {
+        guard let pin = pinVault() else { return nil }
+        do {
+            let r = try await pin.runAsync { try await $0.backfillCryptoHistory(accountId: accountId) }
+            cryptoPricesLogged()
+            guard isCurrent(pin) else { return nil }
+            cryptoChanged()
+            var parts = [String(localized: "Kurse für \(Int(r.filledDays)) Tage nachgeladen")]
+            if r.remainingDays > 0 { parts.append(String(localized: "\(Int(r.remainingDays)) Tage noch offen")) }
+            if !r.unknown.isEmpty { parts.append(String(localized: "Kein Euro-Kurs für \(r.unknown.joined(separator: ", "))")) }
+            if let e = r.error { parts.append(String(localized: "Kurse konnten nicht geladen werden: \(e)")) }
+            toast = parts.joined(separator: " · ")
+            return r
+        } catch {
+            cryptoPricesLogged()
+            if isCurrent(pin) { toast = describe(error) }
+            return nil
         }
     }
 

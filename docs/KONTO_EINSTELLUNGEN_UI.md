@@ -26,6 +26,7 @@ Die Felder von oben nach unten:
 | Kontoart | Auswahl; nicht bei Offline-Konten, die sind immer Bargeld |
 | Startsaldo | Betrag mit Währung; nur wenn der Kontostand aus den Buchungen berechnet wird und das Konto nicht aufgelöst ist. Darunter „Stichtag und Kalibrierung …“ |
 | Kontonummer, IBAN, Bank | Je eine Zeile mit Beschriftung links, nur Anzeige, nur wenn vorhanden (kommen von der Bank bzw. vom Import); jeder Wert lässt sich einzeln markieren und kopieren |
+| IBAN (eintragbar) | Statt der Anzeigezeile ein Eingabefeld, wenn die Bank keine IBAN liefert (z. B. Verrechnungskonto von Trade Republic) und die im Formular gewählte Kontoart Geld empfangen kann (nicht bei Depot, Bargeld, Bestellkonto, Zahlungsdienst; eine schon eingetragene IBAN bleibt bei jeder Kontoart bearbeitbar, damit sie sich wieder entfernen lässt). Sichern übernimmt die IBAN vor den übrigen Feldern: lehnt der Kern sie ab (z. B. weil ein anderes Konto sie trägt), bleibt nichts gespeichert und das Blatt offen. Haken bzw. Kreuz für die Prüfsumme, darunter der Hinweis, dass das Konto mit IBAN bei Umbuchungen als Ziel zur Wahl steht; Sichern bleibt bei ungültiger IBAN gesperrt. Eine IBAN der Bank bleibt Anzeige. Wird per iCloud abgeglichen, die neuere Änderung gilt (#2607) |
 | Bank in der Seitenleiste | Auswahl „Standard“ (Bankname), „Eigener Name“ (darunter ein Textfeld, Platzhalter der Bankname) oder „Ausblenden“; bestimmt nur die Zeile unter dem Kontonamen in der Seitenleiste (in der Dichte „Kompakt“ nur bei gleichnamigen Konten sichtbar), Abrufe ändern sie nicht; wird per iCloud abgeglichen, die neuere Änderung gilt (#1467). Die Zeile „Bank“ trägt bei Konten mit Bankzugang den Zusatz „(vom Bankzugang)“, Einstellungen › Banken nennt unter „Anzeigename“, wie viele Konten des Zugangs eine eigene Wahl haben |
 | Advanzia-Benutzername | Nur bei Advanzia-Konten, samt Zugangsfeldern |
 | Konto-Notiz | Beschriftung in der linken Spalte, Editor rechts. Die Anzeige unter dem Kontonamen ist auf die Kontoansicht beschränkt (#1971). Beim iCloud-Abgleich gilt die neuere Änderung (#980). |
@@ -43,6 +44,10 @@ Die Felder von oben nach unten:
   `setAccountArchived(true)` und `deleteAccount` nacheinander auf (das Archivieren ist in der Oberfläche nicht sichtbar;
   schlägt das Löschen fehl, bleibt das Konto archiviert). Danach schließt der Dialog, die Auswahl wechselt auf „Alle Konten“.
   Die Rückfrage ist ein System-Dialog und wird nie in Problemberichten abgebildet, daher braucht sie kein `.sensitive()`.
+- **Kontenauswahl nach dem Löschen:** Bei einer Bankverbindung mit weiteren Konten steht der gelöschte
+  Eintrag zunächst auf **Aus**. Bestätigt ein vollständiger Abruf, dass die Bank dieses Konto nicht mehr
+  anbietet, verschwindet es aus der Auswahl. Beim erneuten Einschalten legt der nächste Abruf ein frisches
+  Konto mit den aktuellen Daten der Bank an. Die gelöschte lokale Historie bleibt gelöscht.
 - **Startsaldo:** Leeres Feld entfernt den Startsaldo, sonst wird der Betrag mit dem bisherigen Stichtag gespeichert.
   „Stichtag und Kalibrierung …“ schließt den Dialog und öffnet das bisherige Startsaldo-Sheet (`OpeningBalanceSheet`)
   mit Stichtag, Kalibrieren und Vorschau; nicht gesicherte Eingaben im Dialog gehen dabei verloren.

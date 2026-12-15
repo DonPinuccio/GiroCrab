@@ -26,6 +26,11 @@ uniffi::setup_scaffolding!();
 pub mod asset_classification;
 pub mod asset_counterbooking;
 pub mod assets;
+// Android-only JNI hook: initializes rustls-platform-verifier before any
+// connector dials out (see GiroCrabApplication.kt on the app side).
+#[cfg(target_os = "android")]
+mod android_jni;
+mod bank_balance;
 pub mod banking_gate;
 pub mod batch_csv;
 pub mod connectors;
@@ -35,6 +40,7 @@ mod dates;
 pub mod demo;
 pub mod depot_debug;
 pub mod depot_values;
+pub mod distributions;
 pub mod document_links;
 pub mod documents;
 pub mod ebon;
@@ -88,6 +94,7 @@ pub mod user_groups;
 pub mod vault;
 pub mod vault_manager;
 pub mod wealth_optimizer;
+pub mod wealth_snapshot;
 
 #[cfg(test)]
 pub(crate) mod test_support;

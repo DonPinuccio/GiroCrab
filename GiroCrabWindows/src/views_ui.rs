@@ -274,11 +274,18 @@ fn keep<T>(slot: &mut T, read: Result<T, String>, failed: &mut Option<String>) {
     }
 }
 
-fn toggle_fold(win: &MainWindow, id: &str) {
+fn toggle_fold(win: &MainWindow, id: &str, recursive: bool) {
+    let mode = GroupMode::from_index(win.get_group_mode());
     with_ui(|u| {
-        if !u.folded.remove(id) {
-            u.folded.insert(id.to_string());
-        }
+        let targets = nav::fold_targets(
+            id,
+            &u.accounts,
+            &u.user_groups,
+            &u.categories,
+            mode,
+            recursive,
+        );
+        nav::apply_fold(&mut u.folded, id, &targets);
     });
     render_sidebar(win);
 }
@@ -428,6 +435,8 @@ fn depot_data(
                         date: p.date,
                         value_cents: p.value_cents,
                         covered: p.covered_depots,
+                        total: p.total_depots,
+                        changed: p.coverage_changed,
                     })
                     .collect()
             })
@@ -886,6 +895,7 @@ pub fn on_lock(win: &MainWindow) {
     win.set_doc_fetch_shown(false);
     win.set_doc_fetch_on(false);
     crate::tags_ui::on_lock(win);
+    crate::manage_ui::on_lock(win);
     crate::groups_ui::on_lock(win);
     crate::assets_loans_ui::on_lock(win);
     crate::recurring_ui::on_lock(win);
@@ -1422,38 +1432,44 @@ fn wire_rules(win: &MainWindow, slot: &VaultSlot) {
                     return;
                 }
             };
+            if apply {
+                if win.get_category_busy() || !win.get_replace_category().is_empty() {
+                    return;
+                }
+                win.set_category_busy(true);
+            }
             win.set_rule_status("Wird geprüft …".into());
             let weak = win.as_weak();
             std::thread::spawn(move || {
                 let category = rule.category_id;
                 let result = v.preview_rule(rule, 100_000).map_err(|e| e.to_string());
                 let result = result.and_then(|hits| {
-                    let open: Vec<i64> = hits
-                        .iter()
-                        .filter(|b| b.category_id.is_none())
-                        .map(|b| b.id)
-                        .collect();
+                    let batch = crate::category_edit::Batch::plan(
+                        hits.iter()
+                            .filter(|b| b.category_id.is_none() || b.split_count > 0)
+                            .map(|b| (b.id, b.split_count)),
+                    );
                     if apply {
-                        for id in &open {
-                            v.set_transaction_category(*id, Some(category))
-                                .map_err(|e| e.to_string())?;
-                        }
+                        batch.apply(&v, Some(category))?;
                     }
-                    Ok((hits.len(), open.len()))
+                    Ok((hits.len(), batch))
                 });
-                let _ = weak.upgrade_in_event_loop(move |win| match result {
-                    Ok((all, open)) => {
-                        win.set_rule_status(SharedString::new());
-                        win.set_rule_preview(
-                            if apply {
+                let _ = weak.upgrade_in_event_loop(move |win| {
+                    if !crate::is_current(&v) { return; }
+                    if apply { win.set_category_busy(false); crate::reload(&win, v); }
+                    match result {
+                        Ok((all, batch)) => {
+                            win.set_rule_status(SharedString::new());
+                            let open = batch.ids.len();
+                            let message = if apply {
                                 format!("{open} unkategorisierte Buchung(en) zugeordnet ({all} Treffer).")
                             } else {
                                 format!("{all} Treffer, davon {open} ohne Kategorie.")
-                            }
-                            .into(),
-                        );
+                            };
+                            win.set_rule_preview(format!("{message}{}", batch.notice()).into());
+                        }
+                        Err(e) => win.set_rule_status(e.into()),
                     }
-                    Err(e) => win.set_rule_status(e.into()),
                 });
             });
         };
@@ -1518,17 +1534,51 @@ pub fn wire(win: &MainWindow, vault: VaultSlot) {
         let Some(win) = weak.upgrade() else { return };
         let key = key.to_string();
         if let Some(id) = nav::toggle_id(&key) {
-            toggle_fold(&win, id);
+            toggle_fold(&win, id, false);
         } else if let (Some(target), Some(v)) = (Target::parse(&key), vault_of(&slot)) {
             select_target(&win, &v, target);
         }
     });
 
+    // "Umsätze exportieren …" of a sidebar row's right-click menu (#2400): resolves the
+    // accounts of the right-clicked row (not the selection) and preselects them in the
+    // Export tab.
     let weak = win.as_weak();
-    win.on_side_fold(move |key| {
+    win.on_side_export(move |key| {
         let Some(win) = weak.upgrade() else { return };
-        if let Some(id) = nav::category_fold_id(&key) {
-            toggle_fold(&win, &id);
+        let key = key.to_string();
+        let mode = GroupMode::from_index(win.get_group_mode());
+        let action = with_ui(|u| {
+            crate::settings_import::side_export_action(
+                privacy_on(&win),
+                &key,
+                &u.accounts,
+                &u.user_groups,
+                mode,
+            )
+        });
+        match action {
+            crate::settings_import::SideExportAction::BlockedPrivacy => {
+                win.set_sync_status("Im Privatmodus ist der Export gesperrt.".into());
+            }
+            crate::settings_import::SideExportAction::Open(s) => {
+                crate::settings_import_ui::open_export_scope(&win, s);
+            }
+            crate::settings_import::SideExportAction::Empty => {
+                win.set_sync_status("Diese Auswahl enthält keine Konten.".into());
+            }
+            crate::settings_import::SideExportAction::Ignored => {}
+        }
+    });
+
+    let weak = win.as_weak();
+    win.on_side_fold(move |key, recursive| {
+        let Some(win) = weak.upgrade() else { return };
+        let key = key.to_string();
+        if let Some(id) = nav::toggle_id(&key) {
+            toggle_fold(&win, id, recursive);
+        } else if let Some(id) = nav::category_fold_id(&key) {
+            toggle_fold(&win, &id, recursive);
         }
     });
 
@@ -1561,11 +1611,7 @@ mod tests {
     use super::*;
 
     fn demo_vault() -> (Arc<Vault>, PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "girocrab-win-views-{}-{:?}.sqlite",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let path = crate::test_tmp::path("views.sqlite");
         let vault = Vault::open(path.display().to_string(), vec![7; 32]).unwrap();
         vault.seed_demo_data().unwrap();
         (vault, path)

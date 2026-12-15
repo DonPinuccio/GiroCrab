@@ -26,6 +26,102 @@ final class DepotMetricsTests: XCTestCase {
                             bookingText: "", cashTransactionId: nil)
     }
 
+    // MARK: activities layout
+
+    /// iPad portrait has no room for the seven columns (names and ISINs were cut off); a Mac window has.
+    func testActivitiesTableNeedsRoomForItsColumns() {
+        XCTAssertFalse(DepotActivitiesView.showsTable(width: 794, textScale: 1))
+        XCTAssertTrue(DepotActivitiesView.showsTable(width: 1100, textScale: 1))
+        XCTAssertFalse(DepotActivitiesView.showsTable(width: 1100, textScale: 1.3), "larger text needs more room")
+    }
+
+    // MARK: activity order
+
+    func testActivitySortNeverComparesAmountsAcrossCurrencies() {
+        let rows = [
+            tx(1, .dividend, value: 500, date: "2026-03-01", currency: "USD"),
+            tx(2, .buy, value: 100, date: "2026-02-01"),
+            tx(3, .fee, value: 900, date: "2026-02-15"),       // a cost line shows no value: always last
+            tx(4, .buy, value: 300, date: "2026-01-01"),
+        ]
+        func ids(_ s: ActivitySort) -> [Int64] { DepotActivities.sorted(rows, by: s).map(\.id) }
+        XCTAssertEqual(ids(ActivitySort(key: .value, ascending: false)), [4, 2, 1, 3])
+        XCTAssertEqual(ids(ActivitySort(key: .value, ascending: true)), [2, 4, 1, 3])
+        XCTAssertEqual(ids(ActivitySort()), [1, 3, 2, 4], "newest first")
+        XCTAssertEqual(ids(ActivitySort(key: .date, ascending: true)), [4, 2, 3, 1])
+    }
+
+    func testActivitySortBreaksTiesNewestFirstAndToggles() {
+        let rows = [tx(1, .buy, date: "2026-01-01", name: "B"), tx(2, .buy, date: "2026-02-01", name: "A"),
+                    tx(3, .buy, date: "2026-03-01", name: "B")]
+        var sort = ActivitySort()
+        sort.toggle(.security)
+        XCTAssertEqual(DepotActivities.sorted(rows, by: sort).map(\.id), [2, 3, 1])
+        sort.toggle(.security)
+        XCTAssertEqual(DepotActivities.sorted(rows, by: sort).map(\.id), [3, 1, 2])
+    }
+
+    // MARK: table width
+
+    func testPositionsTableNeedsRoomForItsColumns() {
+        XCTAssertFalse(DepotPositionsTable<EmptyView>.showsColumns(width: 802, textScale: 1))   // iPad portrait
+        XCTAssertTrue(DepotPositionsTable<EmptyView>.showsColumns(width: 900, textScale: 1))
+        XCTAssertFalse(DepotPositionsTable<EmptyView>.showsColumns(width: 900, textScale: 1.3))
+    }
+
+    // MARK: all depots
+
+    func testSoldPositionsSearchAndStayApartPerDepot() {
+        let value = ValuePosition(position: "IE00BKM4GZ66", name: "Emerging Markets", currency: "EUR", firstDate: "2025-01-02",
+                                  lastDate: "2026-10-13", lastValueCents: 0, held: false)
+        let a = SoldPosition(accountId: 1, depot: "A", value: value), b = SoldPosition(accountId: 2, depot: "B", value: value)
+        XCTAssertNotEqual(a.id, b.id)
+        XCTAssertTrue(a.matches(" emerging "))
+        XCTAssertTrue(a.matches("ie00bkm"))
+        XCTAssertFalse(a.matches("world"))
+        XCTAssertTrue(a.matches("emerging ie00bkm"))
+    }
+
+    // MARK: day change and cost price per position
+
+    func testMergedPositionAddsDayChangeOnlyWhenComplete() {
+        func asset(value: Int64, prev: Int64?, cost: Int64) -> ClassifiedAsset {
+            var h = Holding(isin: "IE00B4L5Y983", wkn: "", name: "X", quantity: 1, currentPriceCents: value,
+                            purchasePriceCents: cost, valueCents: value)
+            h.prevDayValueCents = prev
+            return ClassifiedAsset(holding: h, classification: AssetClassification(
+                securityKey: h.isin, assetClass: .equity, assetClassSource: .rule, instrument: .etf, instrumentSource: .rule),
+                assetItemId: nil)
+        }
+        let both = DepotPosition.merged(DepotPosition.make([asset(value: 1_100, prev: 1_000, cost: 900),
+                                                            asset(value: 900, prev: 1_000, cost: 900)]))[0]
+        XCTAssertEqual(both.day, HoldingFigures.Day(cents: 0, previousValueCents: 2_000))
+        XCTAssertEqual(both.holding.purchasePriceCents, 900)
+        let partial = DepotPosition.merged(DepotPosition.make([asset(value: 1_100, prev: 1_000, cost: 900),
+                                                               asset(value: 900, prev: nil, cost: 800)]))[0]
+        XCTAssertNil(partial.day)
+        XCTAssertEqual(partial.holding.purchasePriceCents, 0)
+    }
+
+    func testMergedPositionWithDifferentCostPricesExportsNoPurchasePrice() {
+        var usd = holding("X", cost: 900)
+        usd.nativePurchasePriceCents = 950
+        var other = holding("X", cost: 800)
+        other.nativePurchasePriceCents = 850
+        let merged = DepotPosition.merged(DepotPosition.make([asset(usd), asset(other)]))[0]
+        XCTAssertNil(merged.holding.nativePurchasePriceCents)
+        XCTAssertEqual(DepotCSV.priceColumns(merged, accountCurrency: "EUR").purchase, "")
+    }
+
+    // MARK: ISIN search
+
+    func testIsinSearchCarriesOnlyAValidISIN() {
+        XCTAssertEqual(IsinSearch.url(isin: "IE00B4L5Y983")?.absoluteString, "https://duckduckgo.com/?q=IE00B4L5Y983")
+        for bad in ["", "A0RPWH", "IE00B4L5Y983&x=1", "IE00B4L5Y98/", "ie00b4l5y983"] {
+            XCTAssertNil(IsinSearch.url(isin: bad), bad)
+        }
+    }
+
     // MARK: P&L
 
     func testGainPercentIsSumOverCostNotAverageOfPercentages() throws {
@@ -582,7 +678,7 @@ final class DepotMetricsTests: XCTestCase {
         XCTAssertEqual(tiles[2].detail, DepotFormat.percent(100.0 / 9_900.0 * 100, signed: true))
     }
 
-    func testPositionsWithoutAMarketPriceHideItAndMergeKeepsItOnlyWhenAllDo() {
+    func testPositionsWithoutAMarketPriceHideItAndMergeHidesWhatOneLineLacks() {
         let house = asset(holding("Haus", qty: 1, price: 495_000_00))
         let gold = asset(holding("Gold", qty: 2, price: 3_500_00))
         let positions = DepotPosition.make([house, gold], hidesPrice: { $0.holding.name == "Haus" })
@@ -590,8 +686,58 @@ final class DepotMetricsTests: XCTestCase {
         XCTAssertEqual(DepotPosition.make([house, gold]).map(\.hidesPrice), [false, false])
         let a = DepotPosition.make([house, house], hidesPrice: { _ in true })
         XCTAssertTrue(DepotPosition.merged(a).allSatisfy(\.hidesPrice))
-        let mixed = DepotPosition.make([house, house], hidesPrice: { _ in false })
-        XCTAssertFalse(DepotPosition.merged(mixed).contains(where: \.hidesPrice))
+        let none = DepotPosition.make([house, house], hidesPrice: { _ in false })
+        XCTAssertFalse(DepotPosition.merged(none).contains(where: \.hidesPrice))
+        // one line without a quantity: the merged row shows neither a partial sum nor a 0
+        var mixed = DepotPosition.make([gold, gold])
+        mixed[1].hidesQuantity = true
+        let row = DepotPosition.merged(mixed)[0]
+        XCTAssertTrue(row.hidesQuantity)
+        XCTAssertFalse(row.hidesPrice)
+        XCTAssertEqual(row.holding.valueCents, 2 * gold.holding.valueCents)
+    }
+
+    func testWealthIncomeCountsOnlyTheSelectedOwnersDepots() {
+        // depot 1 is Alice's, depot 2 Bob's
+        let all = [tx(1, .dividend, value: 5_000, account: 1), tx(2, .fee, value: -100, account: 1),
+                   tx(3, .dividend, value: 7_000, account: 2), tx(4, .tax, value: -900, account: 2)]
+        let alice = WealthIncome.make(all, accountIds: [1], since: "2026-01-01")
+        XCTAssertEqual(alice, WealthIncome(dividendsCents: 5_000, feesCents: 100, taxesCents: 0), "Bob's dividends are not Alice's")
+        let bob = WealthIncome.make(all, accountIds: [2], since: "2026-01-01", to: "2026-12-31")
+        XCTAssertEqual(bob, WealthIncome(dividendsCents: 7_000, feesCents: 0, taxesCents: 900))
+        XCTAssertEqual(WealthIncome.make(all, since: "2026-01-01").dividendsCents, 12_000)
+        XCTAssertTrue(WealthIncome.make(all, accountIds: [], since: "2026-01-01").isEmpty)
+        XCTAssertTrue(WealthIncome.make(all, accountIds: [1], since: "2026-01-01", to: "2026-02-01").isEmpty, "outside the twelve months")
+    }
+
+    func testLiveIncomeEndsTodayAndLeavesOutADividendDatedTomorrow() {
+        let live = WealthIncome.period(stichtag: nil, today: "2026-03-01")
+        XCTAssertEqual(live.since, "2025-03-01")
+        XCTAssertEqual(live.to, "2026-03-01", "the last twelve months end today")
+        let past = WealthIncome.period(stichtag: "2025-06-15", today: "2026-03-01")
+        XCTAssertEqual(past.since, "2024-06-15")
+        XCTAssertEqual(past.to, "2025-06-15")
+        let all = [tx(1, .dividend, value: 5_000, date: "2026-03-01"), tx(2, .dividend, value: 7_000, date: "2026-03-02")]
+        XCTAssertEqual(WealthIncome.make(all, since: live.since, to: live.to).dividendsCents, 5_000,
+                       "tomorrow's dividend is no income of the last twelve months")
+    }
+
+    func testClipboardLineLeavesOutWhatTheRowHides() {
+        let h = holding("Gold", qty: 2, price: 3_500_00)
+        let qty = 2.0.formatted(.number.precision(.fractionLength(0...4)))
+        XCTAssertEqual(HoldingFigures.clipboardLine(h),
+                       ["Gold", "ISIN-Gold", "\(qty) × \(Money.format(3_500_00))", Money.format(7_000_00)].joined(separator: " · "))
+        XCTAssertEqual(HoldingFigures.clipboardLine(h, hidesQuantity: true),
+                       ["Gold", "ISIN-Gold", Money.format(3_500_00), Money.format(7_000_00)].joined(separator: " · "))
+        XCTAssertEqual(HoldingFigures.clipboardLine(h, hidesPrice: true),
+                       ["Gold", "ISIN-Gold", qty, Money.format(7_000_00)].joined(separator: " · "))
+        // a value-only observation of a past day: quantity 0 and price 0 are placeholders
+        let unknown = Holding(isin: "ISIN-Gold", wkn: "", name: "Gold", quantity: 0, currentPriceCents: 0, purchasePriceCents: 0, valueCents: 7_000_00)
+        var position = DepotPosition.make([asset(unknown)])[0]
+        position.hidesQuantity = true
+        position.hidesPrice = true
+        XCTAssertEqual(position.clipboardLine, ["Gold", "ISIN-Gold", Money.format(7_000_00)].joined(separator: " · "))
+        XCTAssertEqual(HoldingFigures.clipboardLine(h, hidesValue: true), ["Gold", "ISIN-Gold", qty].joined(separator: " · "))
     }
 
     // MARK: treemap, slice filter

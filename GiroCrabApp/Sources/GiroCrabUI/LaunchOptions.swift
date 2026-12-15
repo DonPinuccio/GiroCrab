@@ -6,7 +6,7 @@ import Foundation
 ///  GIROCRAB_DEMO_SEED=1   same, via environment (works for Xcode schemes / iOS)
 ///  --demo-sync            (with demo data) start "Sync All" right away, to
 ///                         see the push-TAN / code / redirect 2FA sheets
-///  --view alltag|sparplaene|belege|vermoegen|vermoegen-wertpapiere|vermoegen-sachwerte|geplant|neu  start in "Alltag & Konsum" / "Sparpläne & Perks" / "Belege & Postbox" / "Vermögen" / "Neue Umsätze"
+///  --view alltag|sparplaene|belege|vermoegen|vermoegen-wertpapiere|vermoegen-ausschuettungen|vermoegen-sachwerte|geplant|neu  start in "Alltag & Konsum" / "Sparpläne & Perks" / "Belege & Postbox" / "Vermögen" / "Neue Umsätze"
 ///  --fresh-vault          (developer) empty personal vault in a temp folder,
 ///                         fixed key, no Keychain – to try onboarding/setup
 ///  --keep-fresh-vault     (developer) like --fresh-vault, but reopen the temp vault
@@ -19,13 +19,15 @@ import Foundation
 ///  --pick <text|pending|split>  (demo) select the first booking whose merchant or counterparty contains <text>,
 ///                         or the first pending / split booking
 ///  --demo-inspector-edit (demo) open the right-hand inspector in its edit mode (#448)
-///  --demo-sheet account-selection|transfer|moneymoney|moneymoney-db|moneymoney-db:categories|recurring|print|export|rules|palette|sidebar|
+///  --demo-sheet account-selection|transfer|moneymoney|moneymoney-db|moneymoney-db:categories|moneymoney-db:done|recurring|print|export|rules|palette|sidebar|
 ///               categorizer|payee-match|payee-close|payee-nomatch|error|rule-edit|icon-color|category|icon-color-category|
 ///               asset|asset-edit|asset-values|asset-quantities|mandate|collection|collection-files|mandate-select|
-///               tags|tags-accounts|tag-filter|rule-tags|position-history|split|sync-run|sync-run-done
+///               tags|tags-accounts|tag-filter|rule-tags|position-history|split|sync-run|sync-run-done|
+///               delete-bookings
 ///                         (demo) open that sheet pre-filled with fictional data,
 ///                         for README / PR screenshots
-///  --demo-settings general|banks|groups|documents|security|external[:edit|:add|:remove|:select]
+///  --demo-settings general|appearance|banks|merchants|groups|documents|security|external|updates
+///                         Bank-Dialoge: banks:edit, banks:add, banks:remove, banks:select
 ///                         (demo) open the Settings window on that tab (`groups` opens the
 ///                         group editor sheet instead), optionally with
 ///                         the first bank's edit sheet or the "add bank" sheet;
@@ -53,7 +55,8 @@ import Foundation
 ///  --expand-rows          unfold the first two rows of compact position/activity lists
 ///  --window-height <pt>   (macOS, with --screenshot) window height, to see the end of long lists
 ///  --window-width <pt>    (macOS, with --screenshot) resize the main window first, to check narrow layouts
-///  --depot-tab activities|plans (demo) open a securities depot on its activities or savings plans tab
+///  --depot-tab activities|distributions|plans (demo) open a securities depot on its activities, distributions or
+///                         savings plans tab
 ///  --privacy[=all]        (developer) draw every window as in privacy mode: amounts
 ///                         hidden, with `=all` personal data too
 ///  --demo-menu <title>    (macOS, with --screenshot and GIROCRAB_SCREENSHOT_NATIVE=1)
@@ -103,6 +106,9 @@ public struct LaunchOptions: Sendable {
     /// ("transfer-confirm": its review step, "transfer-girocode": its GiroCode step,
     /// "transfer-clipboard": the empty form with the clipboard banner, "transfer-recipients":
     /// "Empfänger verwalten" over the form, "transfer-suggestions": the known recipients under the name)
+    /// `--demo-logos <duckduckgo|google>`: the demo vault loads logos from that provider (screenshots of logos;
+    /// off by default, as in every vault).
+    public var demoLogos: String?
     public var demoSheet: String?
     /// `demoSheet` without the `report:` prefix (#384): `--demo-sheet report:transfer`
     /// opens the same sheet as `--demo-sheet transfer`, with the bug report over it.
@@ -152,6 +158,12 @@ public struct LaunchOptions: Sendable {
         merchantList = arguments.contains("--merchant-list")
         evalSuggestions = arguments.firstIndex(of: "--eval-suggestions").flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
         inspectorEdit = arguments.contains("--demo-inspector-edit")
+        if let i = arguments.firstIndex(of: "--demo-logos"), i + 1 < arguments.count,
+           ["duckduckgo", "google"].contains(arguments[i + 1].lowercased()) {
+            demoLogos = arguments[i + 1].lowercased()
+        } else {
+            demoLogos = nil
+        }
         if let i = arguments.firstIndex(of: "--demo-sheet"), i + 1 < arguments.count {
             demoSheet = arguments[i + 1].lowercased()
         } else {

@@ -22,8 +22,6 @@ QtObject {
     property bool showNewAccount: false
     /// "Saldo korrigieren …": { accountId } or null.
     property var correctionRequest: null
-    /// Waiting for the answer of "Buchung löschen …".
-    property var deleting: null
 
     function isOffline(accountId) { return ids.indexOf(accountId) >= 0 }
 
@@ -61,8 +59,14 @@ QtObject {
 
     function openBalanceCorrection(accountId) { correctionRequest = { accountId: accountId } }
 
+    /// OfflineStore.changeRevision: counts saved, deleted and mirrored manual bookings and balance
+    /// corrections. A booking moved to another day changes neither a balance nor a count: views
+    /// that show a past day reload on it.
+    property int changeRevision: 0
+
     /// Everything a changed booking or balance shows up in.
     function reloadAfterManualChange() {
+        changeRevision++
         AppModel.reloadAccounts(); AppModel.reloadBookings(); AppModel.reloadHistory(); AppModel.reloadCategories()
         // a manual booking can start or end a recurring payment and changes the planning (#1514)
         AppModel.refreshRecurring(); AppModel.reloadPlanning()
@@ -73,13 +77,6 @@ QtObject {
         const id = AppModel.core("save_manual_booking", { account_id: accountId, booking_id: bookingId, setup: setup })
         reloadAfterManualChange()
         return id
-    }
-
-    function deleteManualBooking(b) {
-        if (AppModel.run(() => { AppModel.core("delete_manual_booking", { booking_id: b.id }); return true }) === undefined) return
-        if (AppModel.selectedBookingID === b.id) AppModel.selectedBookingID = null
-        AppModel.toast = qsTr("Buchung gelöscht")
-        reloadAfterManualChange()
     }
 
     /// AppModel.runInOwnVault (#487): the action runs in the own vault, not the demo. Coming from

@@ -24,7 +24,7 @@ Rectangle {
         const sm = SidebarModel
         const out = []
         const shown = a => m.isSidebarAccountListed(a)
-        if (!sm.accountsCollapsed || !m.allAccounts.length) {
+        if (!sm.accountsCollapsed || m.isSidebarAccountSearching || !m.allAccounts.length) {
             // the root of the account tree: „Alle Konten“
             out.push({ type: "allAccounts" })
             if (m.showsAccountTree) {
@@ -37,8 +37,8 @@ Rectangle {
                         if (!open) continue
                         if (!m.isSidebarAccountSearching && !g.accounts.length && !g.is_ungrouped && m.userGroupSubtree(g.uuid).length === 1)
                             out.push({ type: "hint", depth: g.depth, text: qsTr("Konten hierher ziehen"), group: g })
-                        // icon on the group header's icon axis (behind the chevron column)
-                        g.accounts.forEach((a, i) => { if (shown(a)) out.push({ type: "account", account: a, indent: (g.depth + 1) * sm.iconInset, group: g, row: i }) })
+                        // one indentStep in from the group header's icon, like DisclosureChevron.accountInset
+                        g.accounts.forEach((a, i) => { if (shown(a)) out.push({ type: "account", account: a, indent: (g.depth + 1) * sm.iconInset + sm.indentStep, group: g, row: i }) })
                     }
                 } else {
                     const byBank = m.accountView === "byBank"
@@ -61,6 +61,8 @@ Rectangle {
             out.push({ type: "nav", key: "planned", symbol: "calendar.badge.clock", title: qsTr("Geplant"), badge: sm.plannedCount })
             // „Lastschriften“ (#143): mandates and collections
             out.push({ type: "nav", key: "directDebits", symbol: "arrow.down.left.arrow.up.right.square", title: qsTr("Lastschriften"), badge: sm.mandateCount })
+            // „Abos & Verträge“ (#1787): marked recurring expenses and incomes
+            out.push({ type: "nav", key: "subscriptions", symbol: "repeat.circle", title: qsTr("Abos & Verträge"), badge: 0 })
         }
         out.push({ type: "caption", key: "documents", title: qsTr("Dokumente"), open: !sm.documentsCollapsed })
         if (!sm.documentsCollapsed)
@@ -90,10 +92,10 @@ Rectangle {
     }
     /// SidebarView.swift › selectedCategoryID: a selected category becomes the parent of „Neue Kategorie“.
     readonly property var selectedCategoryID: AppModel.sidebarSelection.startsWith("category:") ? Number(AppModel.sidebarSelection.slice(9)) : null
-    function toggleCaption(key) {
+    function toggleCaption(key, recursive) {
         if (key === "payments") SidebarModel.paymentsCollapsed = !SidebarModel.paymentsCollapsed
         else if (key === "documents") SidebarModel.documentsCollapsed = !SidebarModel.documentsCollapsed
-        else if (key === "categories") AppModel.categoriesCollapsed = !AppModel.categoriesCollapsed
+        else if (key === "categories") AppModel.toggleCategoriesCollapsed(!!recursive)
     }
 
     /// The selection key of a row, "" for rows that cannot be selected.
@@ -126,13 +128,61 @@ Rectangle {
             return
         }
     }
-    /// →/←: expand / collapse the selected category; ← on a sub-category selects its parent.
-    function foldSelection(expand) {
+    /// →/←: expand / collapse the selected disclosure row (Shift+→/← acts recursively on
+    /// the entire subtree); ← on a sub-category selects its parent.
+    function foldSelection(expand, recursive) {
         const sel = AppModel.sidebarSelection
         const i = rows.findIndex(r => rowKey(r) === sel)
-        if (i < 0 || rows[i].type !== "category") return false
+        if (i < 0) return false
         const r = rows[i]
-        if (r.hasChildren && r.open !== expand) { AppModel.toggleExpandedCategory(r.category.id); return true }
+        if (r.type === "allAccounts") {
+            if (AppModel.allAccounts.length === 0) return false
+            if (AppModel.showsAccountTree !== expand || recursive) {
+                if (AppModel.showsAccountTree === expand && recursive)
+                    AppModel.setAllCurrentAccountGroupsCollapsed(!expand)
+                else
+                    AppModel.toggleAllAccountsCollapsed(!!recursive)
+                return true
+            }
+            return false
+        }
+        if (r.type === "userGroup") {
+            if (r.open !== expand || recursive) {
+                if (r.open === expand && recursive) {
+                    const c = Object.assign({}, AppModel.collapsedUserGroups)
+                    for (const g of AppModel.userGroupSubtree(r.group.uuid)) {
+                        if (expand) delete c[g.uuid]; else c[g.uuid] = true
+                    }
+                    AppModel.collapsedUserGroups = c
+                } else {
+                    AppModel.toggleCollapsedUserGroup(r.group.uuid, !!recursive)
+                }
+                return true
+            }
+            return false
+        }
+        if (r.type === "kindGroup") {
+            if (r.open !== expand) {
+                if (r.bank) AppModel.toggleCollapsedBank(r.group.id)
+                else AppModel.toggleCollapsedGroup(r.group.id)
+                return true
+            }
+            return false
+        }
+        if (r.type !== "category") return false
+        if (r.hasChildren && (r.open !== expand || recursive)) {
+            if (r.open === expand && recursive) {
+                const c = Object.assign({}, AppModel.expandedCategories)
+                const node = AppModel._findCategoryNode(AppModel.categoryTree, r.category.id)
+                const ids = []
+                if (node) AppModel._collectCategoryBranchIDs([node], ids)
+                for (const cid of ids) { if (expand) c[cid] = true; else delete c[cid] }
+                AppModel.expandedCategories = c
+            } else {
+                AppModel.toggleExpandedCategory(r.category.id, !!recursive)
+            }
+            return true
+        }
         if (expand) return false
         for (let j = i - 1; j >= 0 && rows[j].type === "category"; j--) {
             if (rows[j].depth === r.depth - 1) {
@@ -162,10 +212,11 @@ Rectangle {
             Keys.onPressed: e => {
                 // keys the search field (a child) does not take stay with the field
                 if (!keyNav.activeFocus) return
-                if (e.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)) return
-                if (e.key === Qt.Key_Down) { sidebar.moveSelection(1); e.accepted = true }
-                else if (e.key === Qt.Key_Up) { sidebar.moveSelection(-1); e.accepted = true }
-                else if (e.key === Qt.Key_Right || e.key === Qt.Key_Left) e.accepted = sidebar.foldSelection(e.key === Qt.Key_Right)
+                if (e.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
+                const shift = !!(e.modifiers & Qt.ShiftModifier)
+                if (!shift && e.key === Qt.Key_Down) { sidebar.moveSelection(1); e.accepted = true }
+                else if (!shift && e.key === Qt.Key_Up) { sidebar.moveSelection(-1); e.accepted = true }
+                else if (e.key === Qt.Key_Right || e.key === Qt.Key_Left) e.accepted = sidebar.foldSelection(e.key === Qt.Key_Right, shift)
             }
             // Mouse drags move accounts and groups (like the Mac sidebar); the wheel scrolls –
             // over the rows (handler on the ListView, which as a non-interactive Flickable does
@@ -215,12 +266,14 @@ Rectangle {
                     selectionKey: "all"
                     // the height of an account row, text centred (#658); SidebarView.swift › AccountRowHeight (#884)
                     rowHeight: Math.round((SidebarModel.compact ? 26 : 34) * Theme.textScale)
+                    chevronEnd: 8 + SidebarModel.rowLeading + SidebarModel.slot + 4
+                    onDoubleClicked: recursive => { if (AppModel.allAccounts.length > 0) AppModel.toggleAllAccountsCollapsed(recursive) }
                     TapHandler { acceptedButtons: Qt.RightButton; onTapped: allMenu.popup() }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: SidebarModel.rowLeading; anchors.rightMargin: SidebarModel.rowTrailing
                         spacing: SidebarModel.gap
                         SidebarChevron { visible: AppModel.allAccounts.length > 0; open: AppModel.showsAccountTree
-                                         onToggled: AppModel.allAccountsCollapsed = !AppModel.allAccountsCollapsed
+                                         onToggled: recursive => AppModel.toggleAllAccountsCollapsed(recursive)
                                          accessibleName: open ? qsTr("Alle Konten einklappen") : qsTr("Alle Konten ausklappen") }
                         Item { visible: AppModel.allAccounts.length === 0; implicitWidth: SidebarModel.slot }   // keeps the icon axis
                         SFIcon { symbol: "square.grid.2x2"; size: 16; color: Theme.secondary; Layout.preferredWidth: 20 }
@@ -247,11 +300,31 @@ Rectangle {
                     // taller hit area for the drop zones (.padding(.vertical, 3))
                     topGap: g.depth === 0 ? 10 : 4
                     rowHeight: Math.max(30, Math.ceil(userGroupName.implicitHeight) + 10, Math.ceil(groupBalances.implicitHeight) + 10)   // a second line instead of "…" (#650); one line per currency (#1844)
+                    chevronEnd: 8 + SidebarModel.rowLeading + g.depth * SidebarModel.iconInset + SidebarModel.slot + 4
+                    onDoubleClicked: recursive => AppModel.toggleCollapsedUserGroup(g.uuid, recursive)
                     TapHandler { acceptedButtons: Qt.RightButton; onTapped: sidebar.openGroupMenu(groupRow.g, groupRow) }
+                    // an account goes to the top of this group; a group above it
+                    // (upper half) or into it as a subgroup (lower half); placed
+                    // before RowLayout (like category rows) so its DragHandler does
+                    // not swallow clicks on SidebarChevron
+                    DropSlot {
+                        key: "g:" + g.uuid
+                        freeLeading: SidebarModel.rowLeading + SidebarModel.slot + g.depth * SidebarModel.iconInset
+                        payload: g.is_ungrouped ? null : { type: "group", uuid: g.uuid, label: g.name }
+                        edgeFor: (half, p) => {
+                            if (p.type !== "group") return "below"
+                            const into = half === "below" && !g.is_ungrouped
+                            return AppModel.canDropGroup(p.uuid, g, into) ? (into ? "into" : "above") : null
+                        }
+                        onPerform: (p, edge) => {
+                            if (p.type === "account") AppModel.moveAccount(p.id, g.uuid, 0)
+                            else AppModel.dropUserGroup(p.uuid, g, edge !== "into")
+                        }
+                    }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: SidebarModel.rowLeading + g.depth * SidebarModel.iconInset; anchors.rightMargin: SidebarModel.rowTrailing
                         spacing: SidebarModel.gap
-                        SidebarChevron { open: modelData.open; onToggled: AppModel.toggleCollapsedUserGroup(g.uuid)
+                        SidebarChevron { open: modelData.open; onToggled: recursive => AppModel.toggleCollapsedUserGroup(g.uuid, recursive)
                                          accessibleName: open ? qsTr("Gruppe einklappen") : qsTr("Gruppe ausklappen") }
                         // the group's colour, like an account's icon
                         SFIcon { symbol: g.sf_symbol; size: 15; Layout.preferredWidth: 20
@@ -284,36 +357,24 @@ Rectangle {
                             }
                         }
                     }
-                    // an account goes to the top of this group; a group above it
-                    // (upper half) or into it as a subgroup (lower half)
-                    DropSlot {
-                        key: "g:" + g.uuid
-                        freeLeading: SidebarModel.rowLeading + SidebarModel.slot + g.depth * SidebarModel.iconInset
-                        payload: g.is_ungrouped ? null : { type: "group", uuid: g.uuid, label: g.name }
-                        edgeFor: (half, p) => {
-                            if (p.type !== "group") return "below"
-                            const into = half === "below" && !g.is_ungrouped
-                            return AppModel.canDropGroup(p.uuid, g, into) ? (into ? "into" : "above") : null
-                        }
-                        onPerform: (p, edge) => {
-                            if (p.type === "account") AppModel.moveAccount(p.id, g.uuid, 0)
-                            else AppModel.dropUserGroup(p.uuid, g, edge !== "into")
-                        }
-                    }
                 } }
                 // "Nach Kontoart" or "Nach Bank": the same SectionHeader
                 DelegateChoice { roleValue: "kindGroup"; delegate: SidebarRow {
+                    id: kindRow
                     required property var modelData
                     readonly property var g: modelData.group
                     readonly property bool isLoanGroup: g.accounts.length > 0 && g.accounts.every(a => a.kind === "Loan")
                     selectionKey: modelData.bank ? "bank:" + g.id : "group:" + g.id
                     topGap: 10
                     rowHeight: Math.max(30, Math.ceil(kindGroupName.implicitHeight) + 10)   // SectionHeader: .lineLimit(2) (#650)
+                    chevronEnd: 8 + SidebarModel.rowLeading + SidebarModel.slot + 4
+                    onDoubleClicked: _ => modelData.bank ? AppModel.toggleCollapsedBank(g.id) : AppModel.toggleCollapsedGroup(g.id)
+                    TapHandler { acceptedButtons: Qt.RightButton; onTapped: sidebar.openKindGroupMenu(kindRow.g) }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: SidebarModel.rowLeading; anchors.rightMargin: SidebarModel.rowTrailing
                         spacing: SidebarModel.gap
                         SidebarChevron { open: modelData.open
-                                         onToggled: modelData.bank ? AppModel.toggleCollapsedBank(g.id) : AppModel.toggleCollapsedGroup(g.id)
+                                         onToggled: _ => modelData.bank ? AppModel.toggleCollapsedBank(g.id) : AppModel.toggleCollapsedGroup(g.id)
                                          readonly property string spokenName: modelData.bank ? g.name : AppModel.masking(g.name, AppModel.redactLabels)
                                          accessibleName: open ? qsTr("„%1“ einklappen").arg(spokenName) : qsTr("„%1“ ausklappen").arg(spokenName) }
                         SFIcon { symbol: g.sf_symbol; size: 15; Layout.preferredWidth: 20 }
@@ -374,7 +435,7 @@ Rectangle {
                                      enabled: parent.gate === null
                                      ToolTip.text: parent.gate ? parent.gate.message : ""
                                      ToolTip.visible: pendingHover.hovered && ToolTip.text !== ""
-                                     onClicked: AppModel.requestSync(modelData.connection) }
+                                     onClicked: AppModel.requestFullSync(modelData.connection) }
                         }
                     }
                 } }
@@ -384,14 +445,22 @@ Rectangle {
                     id: captionRow
                     required property var modelData
                     width: ListView.view.width; height: 32
-                    TapHandler { onTapped: sidebar.toggleCaption(captionRow.modelData.key) }
+                    TapHandler { id: capTap; onTapped: sidebar.toggleCaption(captionRow.modelData.key, !!(capTap.point.modifiers & Qt.AltModifier)) }
                     RowLayout {
                         x: 8 + SidebarModel.rowLeading; y: 12; width: parent.width - x - 14; height: 20
                         spacing: SidebarModel.gap
-                        SidebarChevron { open: captionRow.modelData.open; onToggled: sidebar.toggleCaption(captionRow.modelData.key)
+                        SidebarChevron { open: captionRow.modelData.open; onToggled: recursive => sidebar.toggleCaption(captionRow.modelData.key, recursive)
                                          accessibleName: open ? qsTr("%1 einklappen").arg(captionRow.modelData.title) : qsTr("%1 ausklappen").arg(captionRow.modelData.title) }
                         Text { text: captionRow.modelData.title; font.pixelSize: Theme.caption; font.weight: Font.DemiBold; color: Theme.secondary
                                elide: Text.ElideRight; Layout.fillWidth: true; Accessible.role: Accessible.Heading }
+                        // SidebarView.swift: „Kategorien bearbeiten …“ in the categories' header (#2596)
+                        IconButton {
+                            visible: captionRow.modelData.key === "categories"
+                            symbol: "slider.horizontal.3"; symbolSize: Theme.caption + 2
+                            implicitWidth: 24; implicitHeight: 18
+                            ToolTip.text: qsTr("Kategorien bearbeiten …"); Accessible.name: qsTr("Kategorien bearbeiten")
+                            onClicked: AppModel.openCategoryManager()
+                        }
                     }
                 } }
                 // SidebarView.swift › categorySumNote (#621): caption, secondary, at most two lines,
@@ -414,6 +483,8 @@ Rectangle {
                     required property var modelData
                     readonly property var c: modelData.category
                     selectionKey: "category:" + c.id
+                    chevronEnd: modelData.hasChildren ? 8 + SidebarModel.rowLeading + modelData.depth * SidebarModel.iconInset + SidebarModel.slot + 4 : 0
+                    onDoubleClicked: recursive => { if (modelData.hasChildren) AppModel.toggleExpandedCategory(c.id, recursive) }
                     TapHandler { acceptedButtons: Qt.RightButton; onTapped: sidebar.openCategoryMenu(catRow.c, catRow) }
                     // WP3 (#366): bookings dragged from the list onto a category (leaves only)
                     BookingDropTarget { categoryID: catRow.c.id; enabled: !catRow.modelData.hasChildren }
@@ -435,7 +506,7 @@ Rectangle {
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: SidebarModel.rowLeading + modelData.depth * SidebarModel.iconInset; anchors.rightMargin: SidebarModel.rowTrailing
                         spacing: SidebarModel.gap
-                        SidebarChevron { visible: modelData.hasChildren; open: modelData.open; onToggled: AppModel.toggleExpandedCategory(c.id)
+                        SidebarChevron { visible: modelData.hasChildren; open: modelData.open; onToggled: recursive => AppModel.toggleExpandedCategory(c.id, recursive)
                                          accessibleName: open ? qsTr("„%1“ einklappen").arg(AppModel.masking(c.name, AppModel.redactLabels)) : qsTr("„%1“ ausklappen").arg(AppModel.masking(c.name, AppModel.redactLabels)) }
                         Item { visible: !modelData.hasChildren; implicitWidth: SidebarModel.slot }
                         // CategoryRow: HStack(spacing: 8)
@@ -495,6 +566,7 @@ Rectangle {
         id: addMenu
         AppMenuItem { text: qsTr("Neues Konto …"); icon.name: SF.icon("building.columns"); onTriggered: AppModel.showAddBank = true }
         AppMenuItem { text: qsTr("Neues Offline-Konto …"); icon.name: SF.icon("banknote"); onTriggered: OfflineAccounts.openNewAccount() }
+        AppMenuItem { text: qsTr("Neuer Crypto-Bestand …"); icon.name: SF.icon("bitcoinsign"); onTriggered: Crypto.openNewAccount() }
         AppMenuItem { text: qsTr("Neue Kontengruppe …"); icon.name: SF.icon("folder.badge.plus")
                       onTriggered: AppModel.groupDialog = { kind: "create", movingAccount: null, parent: null } }
         AppMenuSeparator {}
@@ -649,6 +721,9 @@ Rectangle {
         if (x === undefined) menu.popup(); else menu.popup(row, x, y)
     }
     function openConnectionMenu(c) { menuConnection = c; connectionMenu.popup() }
+    /// Right click on a „Nach Kontoart“ / „Nach Bank“ section header (#2400).
+    property var menuKindGroup: null
+    function openKindGroupMenu(g) { menuKindGroup = g; kindGroupMenu.popup() }
     readonly property var menuConnectionOfAccount: menuAccount && menuAccount.archived_unix === null && menuAccount.connection_id !== null
         ? (AppModel.connections.find(c => c.id === menuAccount.connection_id) || null) : null
 
@@ -657,6 +732,9 @@ Rectangle {
         id: allMenu
         AppMenuItem { text: qsTr("Alle Buchungen als gelesen markieren"); icon.name: SF.icon("checkmark.circle"); enabled: AppModel.newCount > 0
                    onTriggered: AppModel.markAllChecked(AppModel.allAccounts.map(a => a.id)) }
+        AppMenuItem { text: qsTr("Umsätze exportieren …"); icon.name: SF.icon("square.and.arrow.up")
+                   enabled: AppModel.exportAllowed && AppModel.allAccounts.length > 0
+                   onTriggered: AppModel.openBookingExportForAccounts(AppModel.allAccounts.map(a => a.id)) }
     }
     // „Belege & Postbox“ (#934): the unread documents
     AppMenu {
@@ -669,6 +747,13 @@ Rectangle {
         id: connectionMenu
         AppMenuItem { text: qsTr("Bankzugang entfernen …"); icon.name: SF.icon("trash")
                    onTriggered: AppModel.sidebarDialog = { kind: "removeConnection", id: sidebar.menuConnection.id } }
+    }
+    // „Nach Kontoart“ / „Nach Bank“ section headers (#2400): the accounts of the section
+    AppMenu {
+        id: kindGroupMenu
+        AppMenuItem { text: qsTr("Umsätze exportieren …"); icon.name: SF.icon("square.and.arrow.up")
+                   enabled: AppModel.exportAllowed && sidebar.menuKindGroup !== null && sidebar.menuKindGroup.accounts.length > 0
+                   onTriggered: AppModel.openBookingExportForAccounts(sidebar.menuKindGroup.accounts.map(a => a.id)) }
     }
     // SidebarView.swift › accountMenu (#981): name, symbol & colour, Kontoart, Kontoinhaber,
     // Startsaldo and the rest of the account's data live in the settings sheet; the menu
@@ -709,6 +794,9 @@ Rectangle {
         }
         AppMenuSeparator {}
         AppMenuItem { text: qsTr("Alle Buchungen als gelesen markieren"); icon.name: SF.icon("checkmark.circle"); onTriggered: AppModel.markAllChecked([accountMenu.a.id]) }
+        AppMenuItem { text: qsTr("Umsätze exportieren …"); icon.name: SF.icon("square.and.arrow.up")
+                   enabled: AppModel.exportAllowed && accountMenu.a !== null
+                   onTriggered: AppModel.openBookingExportForAccounts([accountMenu.a.id]) }
         // ManualLoanAccountMenu (ManualLoansUI.swift)
         AppMenuItem { readonly property bool shown: AppModel.isEditableManualLoan(accountMenu.a)
                    visible: shown; height: shown ? implicitHeight : 0
@@ -734,7 +822,7 @@ Rectangle {
             text: conn ? qsTr("%1 abrufen").arg(AppModel.menuText(AppModel.masking(accountMenu.a.name))) : ""
             icon.name: SF.icon("arrow.triangle.2.circlepath")
             enabled: conn !== null && AppModel.bankingGate(conn) === null
-            onTriggered: AppModel.requestSync(conn)
+            onTriggered: AppModel.requestSyncAccount(accountMenu.a)
         }
         // AccountCopyMenu (BalanceHeaderView.swift)
         AppMenu {
@@ -769,6 +857,9 @@ Rectangle {
         AppMenuItem { text: qsTr("Symbol && Farbe …"); icon.name: SF.icon("paintpalette"); onTriggered: AppModel.iconColorTarget = { type: "group", uuid: groupMenu.g.uuid } }
         AppMenuItem { text: qsTr("Alle Buchungen als gelesen markieren"); icon.name: SF.icon("checkmark.circle")
                    onTriggered: AppModel.markAllChecked(AppModel.userGroupAccountIDs(groupMenu.g.uuid)) }
+        AppMenuItem { text: qsTr("Umsätze exportieren …"); icon.name: SF.icon("square.and.arrow.up")
+                   enabled: AppModel.exportAllowed && groupMenu.g !== null && AppModel.userGroupAccountIDs(groupMenu.g.uuid).length > 0
+                   onTriggered: AppModel.openBookingExportForAccounts(AppModel.userGroupAccountIDs(groupMenu.g.uuid)) }
         AppMenu {
             id: groupMoveMenu
             title: qsTr("Verschieben nach")
@@ -803,10 +894,13 @@ Rectangle {
         AppMenuSeparator {}
         AppMenuItem { text: qsTr("Gruppe löschen …"); icon.name: SF.icon("trash"); onTriggered: AppModel.groupDialog = { kind: "delete", group: groupMenu.g } }
     }
-    // "Ohne Gruppe": only the fetch button
+    // "Ohne Gruppe": the fetch button and the group's export
     AppMenu {
         id: ungroupedMenu
         GroupFetchItem { group: sidebar.menuGroup }
+        AppMenuItem { text: qsTr("Umsätze exportieren …"); icon.name: SF.icon("square.and.arrow.up")
+                   enabled: AppModel.exportAllowed && sidebar.menuGroup !== null && AppModel.userGroupAccountIDs(sidebar.menuGroup.uuid).length > 0
+                   onTriggered: AppModel.openBookingExportForAccounts(AppModel.userGroupAccountIDs(sidebar.menuGroup.uuid)) }
     }
     /// Fetches every login behind the group's accounts, like "Alle abrufen".
     component GroupFetchItem: AppMenuItem {

@@ -12,18 +12,23 @@ extension AppModel {
     /// credentials. The credentials alone don't count: they are shared with
     /// PSD2 banks such as C24 and must not move the cards off the web login.
     func usesPortal(_ c: BankConnection) -> Bool {
+        if let route = portalWithoutAppLookup(c) { return route }
+        let app = connectionEnableBankingApp(c.id)
+        return !Self.cardUsesEnableBanking(
+            optIn: settingEntry(Self.enableBankingOptInKey(c.connector))?.value,
+            hasApp: !(app?.applicationId.isEmpty ?? true),
+            hasKey: app?.hasKey ?? false)
+    }
+
+    /// Nil for cards whose route depends on their Enable Banking application.
+    func portalWithoutAppLookup(_ c: BankConnection) -> Bool? {
         if Self.isMagicDemoLogin(c.loginName) { return false }
         // FNZ: direct login with the Zugangs-ID + PIN (PIN sheet, "PIN im
         // Tresor speichern"). The browser window with the FNZsecure approval
         // is the fallback, offered in the PIN sheet and on a missing PIN.
         if !isDemo, [.advanzia, .airPlus, .amazonOrders, .quirion, .sharinbox, .axaShareplan, .unionInvestment, .berghausCie, .raisin, .schwaebischHall, .equatePlus, .edenred].contains(c.connector) { return true }
         guard !isDemo, c.connector == .americanExpress || c.connector == .amazonVisa else { return false }
-        // the card's own application (#824) or the default one
-        let app = connectionEnableBankingApp(c.id)
-        return !Self.cardUsesEnableBanking(
-            optIn: settingEntry(Self.enableBankingOptInKey(c.connector))?.value,
-            hasApp: !(app?.applicationId.isEmpty ?? true),
-            hasKey: app?.hasKey ?? false)
+        return nil
     }
 
     /// Connections fed by an export file the user picks (no login, no sync).
@@ -64,7 +69,7 @@ extension AppModel {
         kind == .amazonVisa ? "enablebanking.use.amazonvisa" : "enablebanking.use.amex"
     }
 
-    static func cardUsesEnableBanking(optIn: String?, hasApp: Bool, hasKey: Bool) -> Bool {
+    nonisolated static func cardUsesEnableBanking(optIn: String?, hasApp: Bool, hasKey: Bool) -> Bool {
         optIn?.trimmingCharacters(in: .whitespaces) == "1" && hasApp && hasKey
     }
 
@@ -236,13 +241,124 @@ extension ConnectorKind {
     }
 }
 
-/// Removes the persisted web-portal cookies/session for this connector.
+/// Removes the persisted web-portal cookies/session for this connector from the shared
+/// (default) data store: portals with a sheet of their own, and what `PortalWebSheet`
+/// logins kept there before #3001.
 @MainActor
 func clearPortalSession(_ kind: ConnectorKind) async {
     let store = WKWebsiteDataStore.default()
     let records = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
     let hosts = kind.portalHosts
     await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: records.filter { r in hosts.contains { r.displayName.contains($0) } })
+}
+
+/// Deletes the data store of a removed login (`AppModel.removeDeletedPortalStores`).
+/// false: WebKit kept it (still in use), try again later.
+@MainActor
+@discardableResult
+func removePortalDataStore(_ id: UUID) async -> Bool {
+    do {
+        try await WKWebsiteDataStore.remove(forIdentifier: id)
+        return true
+    } catch {
+        return !(await WKWebsiteDataStore.allDataStoreIdentifiers).contains(id)
+    }
+}
+
+// MARK: - Own session per login (#3001)
+
+extension AppModel {
+    /// Vault setting naming the browser data store a `PortalWebSheet` login keeps its
+    /// session in (the core drops it with the login). All logins shared the default store
+    /// before: with two Amex logins the second sheet opened in the first login's session.
+    nonisolated static func portalStoreKey(_ id: Int64) -> String { "web.portal_store.\(id)" }
+
+    /// The login's own data store, made on first use. The session the portal kept in the
+    /// shared store before is dropped then: it may belong to another login. Locked vault:
+    /// a store that keeps nothing, never the shared one.
+    func portalDataStore(_ c: BankConnection) async -> WKWebsiteDataStore {
+        let key = Self.portalStoreKey(c.id)
+        let found = try? await vaultOffMain { v -> (String, Bool) in
+            if let s = try v.getSetting(key: key), UUID(uuidString: s) != nil { return (s, false) }
+            let s = UUID().uuidString
+            try v.setSetting(key: key, value: s)
+            return (s, true)
+        }
+        guard let found, let id = UUID(uuidString: found.0) else { return .nonPersistent() }
+        if found.1 { await clearPortalSession(c.connector) }
+        return WKWebsiteDataStore(forIdentifier: id)
+    }
+
+    /// "Web-Sitzung löschen" of one login: its own store, and the portal's leftovers in
+    /// the shared one. The store is looked up first: a vault locked meanwhile must not
+    /// leave the session in place.
+    func forgetPortalSession(_ c: BankConnection) async {
+        let key = Self.portalStoreKey(c.id)
+        let stored = try? await vaultOffMain { try $0.getSetting(key: key) }
+        await clearPortalSession(c.connector)
+        guard let s = stored ?? nil, let id = UUID(uuidString: s) else { return }
+        let store = WKWebsiteDataStore(forIdentifier: id)
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        await store.removeData(ofTypes: types, for: await store.dataRecords(ofTypes: types))
+    }
+
+    /// Setting the core lists the stores of deleted logins in, whichever path deleted
+    /// them (the login, its last account, an iCloud merge): one identifier per line.
+    nonisolated static let removedPortalStoresKey = "web.portal_store.removed"
+
+    private static var portalCleanupRunning = false
+    private static var portalCleanupAgain = false
+
+    /// One run at a time: WebKit crashes when two calls remove the same store at once (#3210).
+    /// A call during a run only asks it for another pass.
+    func removeDeletedPortalStores() async {
+        if Self.portalCleanupRunning {
+            Self.portalCleanupAgain = true
+            return
+        }
+        Self.portalCleanupRunning = true
+        defer { Self.portalCleanupRunning = false }
+        repeat {
+            Self.portalCleanupAgain = false
+            await removeListedPortalStores()
+        } while Self.portalCleanupAgain
+    }
+
+    /// Removes the stores of deleted logins and takes them off the list. A store WebKit
+    /// still uses, and identifiers listed meanwhile, stay for the next time (after a
+    /// deletion and when a vault opens).
+    private func removeListedPortalStores() async {
+        let key = Self.removedPortalStoresKey
+        guard let listed = try? await vaultOffMain({ try $0.getSetting(key: key) }), let listed else { return }
+        var done: [String] = []
+        for id in listed.split(whereSeparator: \.isNewline).map(String.init) {
+            if let uuid = UUID(uuidString: id), !(await removePortalDataStore(uuid)) { continue }
+            done.append(id)
+        }
+        guard !done.isEmpty else { return }
+        _ = try? await vaultOffMain { [done] v in
+            let now = (try v.getSetting(key: key) ?? "").split(whereSeparator: \.isNewline).map(String.init)
+            try v.setSetting(key: key, value: now.filter { !done.contains($0) }.joined(separator: "\n"))
+        }
+    }
+}
+
+/// `PortalWebSheet` in the login's own data store, once that is known (#3001).
+struct PortalLoginSheet: View {
+    @Environment(AppModel.self) private var model
+    let connection: BankConnection
+    @State private var store: WKWebsiteDataStore?
+
+    var body: some View {
+        if let store {
+            PortalWebSheet(connection: connection, dataStore: store)
+        } else {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .macFrame(minWidth: 760, minHeight: 520)
+                .task { store = await model.portalDataStore(connection) }
+        }
+    }
 }
 
 // MARK: - Embedded browser
@@ -309,6 +425,8 @@ private final class PortalNavigationGuard: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        // `<a download>` (blob links included) when the sheet takes downloads (#2379)
+        if navigationAction.shouldPerformDownload, browser?.onDownload != nil { decisionHandler(.download); return }
         guard navigationAction.targetFrame?.isMainFrame ?? true else { decisionHandler(.allow); return }
         let url = navigationAction.request.url
         if ConsentRedirect.allowsMainFrame(url) {
@@ -320,6 +438,91 @@ private final class PortalNavigationGuard: NSObject, WKNavigationDelegate {
         browser?.blockedHost = what
         AppModel.debugLog("portal: blocked non-https main-frame navigation (\(url?.scheme ?? "?"))")
         decisionHandler(.cancel)
+    }
+
+    /// Attachments and files the view cannot show become downloads when the sheet takes them.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        let file = disposition.lowercased().hasPrefix("attachment") || !navigationResponse.canShowMIMEType
+        decisionHandler(file && browser?.onDownload != nil ? .download : .allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = browser?.downloads
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = browser?.downloads
+    }
+}
+
+/// Downloads of a portal page (#2379): written to a private temporary folder, read, deleted,
+/// and handed to `PortalBrowser.onDownload`. Only files from the portal's own https domains.
+@MainActor
+final class PortalDownloads: NSObject, WKDownloadDelegate {
+    weak var browser: PortalBrowser?
+    private var files: [ObjectIdentifier: (download: WKDownload, folder: URL, name: String)] = [:]
+
+    /// A download the portal itself serves: https from its domains, or a `blob:` URL of such a page
+    /// (`blob:https://host/…` carries the page's origin). data:, http and other hosts are refused.
+    nonisolated static func fromPortal(_ url: URL?, domains: PortalDomains) -> Bool {
+        guard var url else { return false }
+        if url.scheme?.lowercased() == "blob" {
+            guard let inner = URL(string: String(url.absoluteString.dropFirst(5))) else { return false }
+            url = inner
+        }
+        return url.scheme?.lowercased() == "https" && domains.allows(url.host)
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+        // the request and, after redirects, the response must both come from the portal
+        guard let browser, browser.onDownload != nil,
+              Self.fromPortal(download.originalRequest?.url, domains: browser.domains),
+              Self.fromPortal(response.url, domains: browser.domains) else {
+            AppModel.debugLog("portal: download refused (not from the portal)")
+            completionHandler(nil)
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("girocrab-download-\(UUID().uuidString)")
+        let name = (suggestedFilename as NSString).lastPathComponent
+        do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } catch {
+            completionHandler(nil)
+            return
+        }
+        files[ObjectIdentifier(download)] = (download, folder, name.isEmpty ? "Dokument.pdf" : name)
+        completionHandler(folder.appendingPathComponent(name.isEmpty ? "Dokument.pdf" : name))
+    }
+
+    func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                  decisionHandler: @escaping @MainActor @Sendable (WKDownload.RedirectPolicy) -> Void) {
+        let allowed = browser.map { Self.fromPortal(request.url, domains: $0.domains) } ?? false
+        if !allowed { AppModel.debugLog("portal: download redirect refused (not to the portal)") }
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    /// Sheet closed: running downloads are cancelled and their folders removed.
+    func cancelAll() {
+        for file in files.values {
+            file.download.cancel(nil)
+            try? FileManager.default.removeItem(at: file.folder)
+        }
+        files.removeAll()
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = files.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        let data = try? Data(contentsOf: file.folder.appendingPathComponent(file.name))
+        try? FileManager.default.removeItem(at: file.folder)
+        if let data { browser?.onDownload?(file.name, data) }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let file = files.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: file.folder)
+        }
+        AppModel.debugLog("portal: download failed")
     }
 }
 
@@ -349,6 +552,10 @@ final class PortalBrowser {
     @ObservationIgnored private let navigationGuard: PortalNavigationGuard
     /// Host (or scheme) of the last main-frame navigation refused as not https.
     fileprivate(set) var blockedHost: String?
+    /// Gets each finished download of the portal (file name, bytes); nil = the page's downloads
+    /// are not taken, as before (#2379).
+    @ObservationIgnored var onDownload: ((String, Data) -> Void)?
+    @ObservationIgnored fileprivate let downloads = PortalDownloads()
 
     /// The page shown is the portal itself (https, one of its domains): only
     /// then are its tables read or its bookings imported.
@@ -432,6 +639,7 @@ final class PortalBrowser {
         }
         ucc.add(WeakHandler(self, domains: domains), name: "girocrab")
         navigationGuard.browser = self
+        downloads.browser = self
         webView.navigationDelegate = navigationGuard
         observation = webView.observe(\.isLoading) { [weak self] w, _ in
             Task { @MainActor in self?.loading = w.isLoading }
@@ -479,6 +687,8 @@ final class PortalBrowser {
             // its URL must not shove the list aside
             if parsePortalStatementListing(body: body).readable {
                 statementList = (body, url, card)
+            } else {
+                AppModel.debugLog("portal: Visa – Kandidat nicht als Liste lesbar (\(Self.maskedPath(url)))")
             }
         }
         let path = Self.maskedPath(url)
@@ -824,6 +1034,13 @@ final class PortalBrowser {
                     return (date, path, nil as PortalStatementRef?)
                 } ?? []
         }
+        if items.isEmpty {
+            if statementList == nil {
+                AppModel.debugLog("portal: Visa – keine Abrechnungsliste erfasst (auch nicht nach dem Laden der Tab-Seite)")
+            } else {
+                AppModel.debugLog("portal: Visa – Liste erfasst, aber kein Eintrag (lesbar=\(readable), rejected=\(rejected), url=\(Self.maskedPath(statementList?.url ?? "")))")
+            }
+        }
         // signed out while discovering (redirect to the login): the rest is lost
         guard onPortal, !onLoginPage else { return ("", "", [], items.count, 1) }
         // only a verifiably empty statement list counts as "nothing new"; neither
@@ -860,27 +1077,28 @@ final class PortalBrowser {
           });
         } catch (e) { return ''; }
         """
-        // Open Bank: the entry names its PDF by document id — the first request
-        // (same API host as the statements list) answers `documentUri`, the
-        // second fetches the PDF itself (a signed URL, another host allowed)
-        let downloadByDocumentId = """
+        // Open Bank: the entry names its PDF by document id. The documents
+        // request goes to the API host of the captured statements list and
+        // authenticates with the `accesstoken` header — the portal reads its
+        // value from the `accessToken` cookie (live-checked: no cookies reach
+        // the API host, the header is what decides; the request goes without
+        // credentials, a credentialed one fails on a wildcard CORS answer).
+        // The answer's `documentUri` is a self-authenticating signed URL
+        // (S3): the app downloads it natively, the page need not read it (no
+        // CORS). A failure answers a JSON object naming the step and status
+        // (no secrets), so the debug log shows where the retrieval broke.
+        let resolveDocumentUri = """
         try {
-          if (location.protocol !== 'https:') return '';
-          var r = await fetch(api + '/mb-api-documents/v2/documents/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(ver), {credentials: 'include'});
-          if (!r.ok) return '';
+          if (location.protocol !== 'https:') return JSON.stringify({step: 'scheme'});
+          var m = document.cookie.match(/(?:^|;\\s*)accessToken=([^;]*)/);
+          if (!m) return JSON.stringify({step: 'token'});
+          var r = await fetch(api + '/mb-api-documents/v2/documents/' + encodeURIComponent(id) + '/versions/' + encodeURIComponent(ver), {credentials: 'omit', headers: {'accesstoken': m[1]}});
+          if (!r.ok) return JSON.stringify({step: 'documents', status: r.status});
           var j = await r.json();
           var uri = j && typeof j.documentUri === 'string' ? j.documentUri : '';
-          if (!uri || uri.indexOf('https:') !== 0) return '';
-          var r2 = await fetch(uri, {credentials: 'include'});
-          if (!r2.ok) return '';
-          var blob = await r2.blob();
-          return await new Promise(function(done) {
-            var f = new FileReader();
-            f.onload = function() { done(String(f.result).split(',')[1] || ''); };
-            f.onerror = function() { done(''); };
-            f.readAsDataURL(blob);
-          });
-        } catch (e) { return ''; }
+          if (!uri || uri.indexOf('https:') !== 0) return JSON.stringify({step: 'documentUri', hasUri: !!uri});
+          return JSON.stringify({uri: uri});
+        } catch (e) { return JSON.stringify({step: 'error', msg: String(e).slice(0, 80)}); }
         """
         // the API host the statements list came from — the document requests
         // go to the same host (live-checked at the real portal)
@@ -894,17 +1112,50 @@ final class PortalBrowser {
                 failed += todo.count - n
                 break
             }
-            var b64 = ""
             if let ref = s.ref, !apiBase.isEmpty {
-                b64 = (try? await webView.callAsyncJavaScript(downloadByDocumentId,
-                                                              arguments: ["api": apiBase, "id": ref.documentId,
-                                                                          "ver": ref.version.isEmpty ? "1" : ref.version],
-                                                              contentWorld: .page) as? String) ?? ""
-            } else {
-                b64 = (try? await webView.callAsyncJavaScript(download, arguments: ["path": s.path, "host": keyHost],
-                                                              contentWorld: .page) as? String) ?? ""
+                // the signed URL resolves in the page, the PDF itself loads
+                // natively (the signature authenticates, no portal cookies)
+                let raw = (try? await webView.callAsyncJavaScript(resolveDocumentUri,
+                                                                  arguments: ["api": apiBase, "id": ref.documentId,
+                                                                              "ver": ref.version.isEmpty ? "1" : ref.version],
+                                                                  contentWorld: .page) as? String) ?? ""
+                let info = raw.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+                guard let uri = info?["uri"] as? String, let url = URL(string: uri),
+                      PortalSignedURL.isAllowed(url)
+                else {
+                    // never log `raw` or the URI: it is the signed document URL
+                    if info?["uri"] != nil {
+                        AppModel.debugLog("portal: Visa-Dokument nicht auflösbar – signierte URL nicht parsbar oder Host nicht erlaubt")
+                    } else {
+                        let step = (info?["step"] as? String).map { String($0.prefix(40)) } ?? "?"
+                        let status = info?["status"].map { String("\($0)".prefix(20)) } ?? "?"
+                        AppModel.debugLog("portal: Visa-Dokument nicht auflösbar – \(raw.isEmpty ? "keine Antwort" : "step=\(step) status=\(status)")")
+                    }
+                    failed += 1
+                    continue
+                }
+                var bytes: Data?
+                var status = 0
+                if let (data, response) = try? await URLSession.shared.data(from: url) {
+                    bytes = data
+                    status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                }
+                if let bytes, bytes.starts(with: Array("%PDF".utf8)) {
+                    out.append(PortalStatement(date: s.date, bytes: bytes))
+                } else {
+                    AppModel.debugLog("portal: Visa-PDF nicht ladbar – signierte URL (status=\(status))")
+                    failed += 1
+                }
+                continue
             }
+            if s.ref != nil {
+                AppModel.debugLog("portal: Visa – documentId ohne API-Host (Liste-url=\(Self.maskedPath(statementList?.url ?? "")))")
+            }
+            let b64 = (try? await webView.callAsyncJavaScript(download, arguments: ["path": s.path, "host": keyHost],
+                                                              contentWorld: .page) as? String) ?? ""
             guard let data = Data(base64Encoded: b64), data.starts(with: Array("%PDF".utf8)) else {
+                AppModel.debugLog("portal: PDF-Link nicht ladbar – keine Antwort")
                 failed += 1
                 continue
             }
@@ -1017,6 +1268,7 @@ final class PortalBrowser {
     func teardown() {
         webView.stopLoading()
         webView.navigationDelegate = nil
+        downloads.cancelAll()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "girocrab")
         observation = nil
         urlObservation = nil
@@ -1108,10 +1360,12 @@ struct PortalWebSheet: View {
     /// The older history (SMS code) is offered once per connection; later syncs close on their own.
     private var historyOfferedKey: String { "portal.historyOffered.\(connection.id)" }
 
-    init(connection: BankConnection) {
+    /// `dataStore`: the login's own (`AppModel.portalDataStore`, #3001).
+    init(connection: BankConnection, dataStore: WKWebsiteDataStore) {
         self.connection = connection
         _browser = State(initialValue: PortalBrowser(url: connection.connector.portalURL ?? URL(string: "about:blank")!,
-                                                     domains: PortalDomains(kind: connection.connector)))
+                                                     domains: PortalDomains(kind: connection.connector),
+                                                     websiteDataStore: dataStore))
     }
 
     private var info: String {

@@ -61,8 +61,10 @@ pub mod raisin;
 pub mod scalable;
 pub mod schwaebisch_hall;
 pub mod sharinbox;
+pub(crate) mod sparkasse_postfach;
 pub mod template;
 pub mod trade_republic;
+pub mod trading212;
 pub mod uberspace;
 pub mod unioninvestment;
 pub mod volkswagen_bank;
@@ -99,6 +101,12 @@ pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_1
 
 /// Client builder with [`USER_AGENT`], a 15 s connection timeout and a separate
 /// timeout for the whole request.
+///
+/// Use the returned builder for HTTP options such as headers, cookies and
+/// redirects. When the shared rustls configuration is installed, reqwest
+/// ignores builder-level TLS options such as custom trust roots and TLS version
+/// limits. Define TLS policy in the rustls configuration. See
+/// [`http::configure_reqwest`] for the platform and fallback behavior.
 pub(crate) fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     http::configure_reqwest(
         reqwest::Client::builder()

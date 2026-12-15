@@ -465,6 +465,8 @@ extension AppModel {
             deleted = true
         }
         if deleted, sidebarSelection == .account(id) { sidebarSelection = .allAccounts }
+        // the last account takes its login along, and with it the login's portal session (#3001)
+        if deleted { Task { await removeDeletedPortalStores() } }
         reloadAll()
     }
 
@@ -475,7 +477,10 @@ extension AppModel {
         if connections.first(where: { $0.id == id })?.connector == .tradeRepublic {
             Task { await WebLoginSheet.clearAllTradeRepublicWebData() }
         }
-        runCore { try vault.deleteBankConnection(connectionId: id) }
+        var deleted = false
+        runCore { try vault.deleteBankConnection(connectionId: id); deleted = true }
+        // its own portal session (#3001): the core listed the store with the deletion
+        if deleted { Task { await removeDeletedPortalStores() } }
         reloadAll()
     }
 
@@ -550,6 +555,33 @@ extension AppModel {
             } else {
                 try vault.requestFullHistory(connectionId: id, range: HistoryRange(setting: setting))
             }
+            return true
+        } catch {
+            errorMessage = describe(error)
+            return false
+        }
+    }
+
+    /// TAN methods the bank allowed FinTS login `id` at its last sync (#2047); empty before it.
+    func finTsTanFunctions(_ id: Int64) -> [FinTsTanFunction] {
+        (try? vault?.fintsTanFunctions(connectionId: id)) ?? []
+    }
+
+    static func finTsTanChoiceKey(_ id: Int64) -> String { "fints.tan_function.\(id)" }
+
+    /// The TAN method chosen for FinTS login `id` among `offered`, "" = automatic: also when the
+    /// bank no longer offers the stored one, as the core then picks automatically (#2047).
+    func finTsTanChoice(_ id: Int64, offered: [FinTsTanFunction]) -> String {
+        let chosen = revealSetting(Self.finTsTanChoiceKey(id))
+        return offered.contains { $0.code == chosen } ? chosen : ""
+    }
+
+    /// Stores the TAN method for FinTS login `id` ("" = automatic). False when it was not
+    /// stored (the error is shown).
+    func setFinTsTanChoice(_ id: Int64, _ code: String) -> Bool {
+        guard let vault else { return false }
+        do {
+            try vault.setSetting(key: Self.finTsTanChoiceKey(id), value: code)
             return true
         } catch {
             errorMessage = describe(error)

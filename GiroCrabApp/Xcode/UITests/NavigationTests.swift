@@ -32,6 +32,20 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(entry.waitForExistence(timeout: 5), "⋯-Menü ohne „Einstellungen“")
         entry.tap()
         XCTAssertTrue(app.navigationBars["Einstellungen"].waitForExistence(timeout: 10), "Einstellungen öffnen sich nicht")
+
+        let appearance = app.buttons["Darstellung"].firstMatch
+        XCTAssertTrue(appearance.waitForExistence(timeout: 5))
+        appearance.tap()
+
+        XCTAssertFalse(app.buttons["Informationen zu Erscheinungsbild"].exists)
+        let info = app.buttons["Informationen zu Farbstil"]
+        XCTAssertTrue(info.waitForExistence(timeout: 5))
+        info.tap()
+        let help = app.staticTexts["Ändert die Farbe von Buchungsliste, Seitenleiste und Infobereich. Eigene Farben im Kopfbereich bleiben erhalten."]
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        appearance.tap()
+        XCTAssertTrue(info.waitForExistence(timeout: 5))
+        XCTAssertFalse(help.exists)
     }
 
     /// Die Demo-Daten haben 74 Buchungen: mehr als ein Bildschirm, also muss die Liste scrollen.
@@ -44,6 +58,40 @@ final class NavigationTests: XCTestCase {
         let result = scrollToEnd(of: list)
         XCTAssertGreaterThan(result.moved, 1, "die Liste ließ sich nicht scrollen")
         XCTAssertTrue(result.reachedEnd, "das Ende der Liste wurde nicht erreicht")
+    }
+
+    /// iPad: ‹ › wechseln zwischen besuchten Ansichten. Das iPhone behält das Zurück des Systems.
+    func testBackAndForwardButtons() {
+        // ‹ › brauchen eine breite Spalte: im Querformat messen
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = launchApp(view: "alle")
+        XCTAssertTrue(app.staticTexts["Alle Konten"].waitForExistence(timeout: 10))
+        let previous = app.navigationBars.buttons["Zurück"].firstMatch
+        let next = app.navigationBars.buttons["Vor"].firstMatch
+        guard isPad else {
+            XCTAssertFalse(previous.exists || next.exists, "iPhone mit ‹ ›")
+            return
+        }
+        XCTAssertTrue(previous.waitForExistence(timeout: 5), "kein „Zurück“")
+        XCTAssertFalse(previous.isEnabled, "„Zurück“ ohne Ziel")
+        showSidebar(in: app)
+        app.staticTexts["Vermögen"].firstMatch.tap()
+        // mit offener Seitenleiste wird die Buchungsspalte zu schmal für ‹ ›
+        app.buttons["Seitenleiste ausblenden"].firstMatch.tap()
+        XCTAssertTrue(previous.waitForExistence(timeout: 5) && previous.isEnabled, "„Zurück“ bleibt deaktiviert")
+        attachScreenshot(of: app, name: "vermoegen")
+        previous.tap()
+        XCTAssertTrue(app.staticTexts["Alle Konten"].waitForExistence(timeout: 10), "„Zurück“ führt nicht zurück")
+        XCTAssertTrue(next.isEnabled, "„Vor“ bleibt deaktiviert")
+        attachScreenshot(of: app, name: "alle-konten")
+    }
+
+    private func attachScreenshot(of app: XCUIApplication, name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
     }
 
     private func assertTitle(_ title: String, in view: String, file: StaticString = #filePath, line: UInt = #line) {

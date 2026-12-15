@@ -10,7 +10,8 @@ use crate::connectors::bank_directory::{BankSearchResult, Psd2Bank};
 use crate::connectors::fints::bank_keys::Rah10KeyfileInfo;
 use crate::connectors::fints_directory::FinTsBankInfo;
 use crate::connectors::fints_presets::FinTsPreset;
-use crate::export::{ExportCsvBalanceLine, ExportCsvColumns, ExportCsvRow};
+use crate::export::{ExportCsvBalanceLine, ExportCsvColumns, ExportCsvRow, PrintReportAssets};
+use crate::loans::{LoanSchedule, LoanScheduleInput};
 use crate::mandates::MandateCsvImport;
 use crate::models::{
     AccountKind, AccountKindSection, CategoryRole, CategoryRoleChoice, ConnectorKind, Holding,
@@ -38,6 +39,11 @@ fn category_role_choices(
 }
 
 #[uniffi::export]
+fn loan_schedule_for(input: LoanScheduleInput) -> Result<LoanSchedule, CoreError> {
+    crate::loans::loan_schedule_for(input)
+}
+
+#[uniffi::export]
 fn core_version() -> String {
     crate::core_version()
 }
@@ -50,6 +56,11 @@ fn fints_builtin_product_id_available() -> bool {
 #[uniffi::export]
 fn generate_master_key() -> Vec<u8> {
     crate::generate_master_key()
+}
+
+#[uniffi::export]
+fn thread_write_count() -> u64 {
+    crate::vault::thread_write_count()
 }
 
 #[uniffi::export]
@@ -268,6 +279,12 @@ fn export_csv(
     balance_lines: Vec<ExportCsvBalanceLine>,
 ) -> String {
     crate::export::export_csv(rows, columns, balance_lines)
+}
+
+/// Stylesheet and paginator script of the booking print report (#3066).
+#[uniffi::export]
+fn print_report_assets() -> PrintReportAssets {
+    crate::export::print_report_assets()
 }
 
 #[uniffi::export]

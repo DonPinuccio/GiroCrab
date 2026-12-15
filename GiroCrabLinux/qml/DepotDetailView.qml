@@ -41,8 +41,8 @@ AssetAccountFrame {
         return c && c.last_sync_unix ? c.last_sync_unix : 0
     }
     /// Anything that can change what the depot shows reloads it: its value, a sync, a classification, the vault.
-    readonly property string loadKey: account ? [account.id, account.balance_cents, account.balance_date, AssetClassification.version,
-                                                 syncStamp, AppModel.vaultGeneration].join("-") : ""
+    readonly property string loadKey: account ? [account.id, account.balance_cents, account.balance_date, account.archived_unix || 0, AssetClassification.version,
+                                                 syncStamp, AppModel.vaultGeneration, Crypto.revision].join("-") : ""
     onLoadKeyChanged: Qt.callLater(reload)
     property int generation: 0
     function reload() {
@@ -123,6 +123,38 @@ AssetAccountFrame {
         ]
     }
 
+    // MARK: historyBanner
+    // The last sync read only part of the history: said in the depot itself, with the way on.
+    Rectangle {
+        id: historyBanner
+        readonly property var connection: dv.account ? AppModel.connections.find(x => x.id === dv.account.connection_id) || null : null
+        readonly property var progress: connection ? AppModel.historyIncomplete[connection.id] || null : null
+        visible: progress !== null
+        Layout.fillWidth: true
+        implicitHeight: bannerRow.implicitHeight + 20
+        radius: 10
+        color: Qt.alpha(Theme.warning, 0.12)
+        RowLayout {
+            id: bannerRow
+            anchors { fill: parent; margins: 10 }
+            spacing: 10
+            SFIcon { symbol: "clock.arrow.circlepath"; color: Theme.warning; Layout.alignment: Qt.AlignTop }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                Text { text: qsTr("Historie noch nicht vollständig. Der nächste Abruf setzt sie fort."); font.pixelSize: Theme.callout; color: Theme.text
+                       wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                ProgressBar { visible: historyBanner.progress !== null && historyBanner.progress.total > 0; Layout.fillWidth: true
+                              from: 0; to: 1; value: historyBanner.progress ? AppModel.historyFraction(historyBanner.progress) : 0 }
+                Text { visible: historyBanner.progress !== null && historyBanner.progress.total > 0
+                       text: historyBanner.progress ? AppModel.historyProgressText(historyBanner.progress) : ""
+                       font.pixelSize: Theme.caption; font.features: { "tnum": 1 }; color: Theme.secondary }
+            }
+            Button { text: qsTr("Weiter abrufen"); enabled: AppModel.syncingConnectionID === null
+                     onClicked: AppModel.requestFullSync(historyBanner.connection) }
+        }
+    }
+
     // MARK: four figures
     DepotMetricGrid {
         visible: dv.loaded
@@ -166,11 +198,28 @@ AssetAccountFrame {
                     implicitWidth: 20; implicitHeight: 20; padding: 0 }
 
     // positions
+    /// A crypto holding (#1836): positions kept by hand, prices fetched on request.
+    readonly property bool crypto: !!account && Crypto.isCrypto(account.id)
+    // CryptoHoldingBar
+    RowLayout {
+        visible: dv.loaded && DepotState.depotTab === "positions" && dv.crypto
+        Layout.fillWidth: true; Layout.leftMargin: 4; Layout.rightMargin: 4
+        spacing: 12
+        Button { text: qsTr("Position hinzufügen …"); icon.name: SF.icon("plus"); flat: true
+                 onClicked: Crypto.addPosition(dv.account.id) }
+        Button { text: qsTr("Kurse aktualisieren"); icon.name: SF.icon("arrow.clockwise"); flat: true
+                 enabled: !Crypto.refreshing; onClicked: Crypto.refreshPrices() }
+        BusyIndicator { visible: Crypto.refreshing; running: visible; implicitWidth: 18; implicitHeight: 18; padding: 0 }
+        Item { Layout.fillWidth: true }
+        Text { text: qsTr("Kurse in Euro, nur auf Anforderung abgerufen"); font.pixelSize: Theme.caption; color: Theme.secondary
+               elide: Text.ElideRight; Layout.maximumWidth: implicitWidth; Layout.fillWidth: true }
+    }
     Unavailable {
         visible: dv.loaded && DepotState.depotTab === "positions" && dv.assets.length === 0
         Layout.topMargin: 30
-        symbol: "chart.line.uptrend.xyaxis"; title: qsTr("Keine Positionen")
-        message: qsTr("Positionen kommen mit dem nächsten Abruf. Wertpapiergeschäfte stehen unter „Aktivitäten“, Geldbewegungen als Buchungen im Verrechnungskonto.")
+        symbol: dv.crypto ? "bitcoinsign" : "chart.line.uptrend.xyaxis"; title: qsTr("Keine Positionen")
+        message: dv.crypto ? qsTr("„Position hinzufügen …“ trägt Kürzel und Stückzahl ein.")
+                           : qsTr("Positionen kommen mit dem nächsten Abruf. Wertpapiergeschäfte stehen unter „Aktivitäten“, Geldbewegungen als Buchungen im Verrechnungskonto.")
     }
     readonly property var positions: loaded ? DepotMetrics.makePositions(assets) : []
     readonly property var shownPositions: DepotMetrics.sortedPositions(
@@ -189,9 +238,16 @@ AssetAccountFrame {
         wide: dv.wide
         currency: dv.currency
         onSortRequested: s => dv.sort = s
-        onCopyAll: AppModel.copyToClipboard(dv.positions.map(p => DepotMetrics.clipboardLine(p.holding, dv.currency)).join("\n"))
+        onCopyAll: AppModel.copyHoldings(dv.positions.map(p => DepotMetrics.clipboardLine(p.holding, dv.currency)).join("\n"))
         historyAvailable: p => !!dv.heldHistory[p.id]
         onHistoryRequested: p => { const v = dv.heldHistory[p.id]; if (v) dv.openHistory(v) }
+        // a crypto holding keeps its positions by hand: the purchase price is part of the position
+        ownPositionEdit: dv.crypto ? { edit: p => { Crypto.editor = Crypto.request(dv.account.id, p) },
+                                       remove: p => { Crypto.deleting = Crypto.request(dv.account.id, p) } } : null
+        // DepotDetailView.swift: the single depot lets the purchase price be set (#1987)
+        purchasePriceEdit: dv.crypto ? null : p => purchaseSheet.show({ accountId: dv.account.id, isin: p.holding.isin, wkn: p.holding.wkn,
+                                                     name: p.displayName, currency: dv.currency,
+                                                     currentCents: p.holding.purchase_price_cents })
     }
     readonly property var shownSold: loaded ? soldPositions.filter(v => matchesSold(v, DepotState.query)) : []
     SoldPositionsSection {
@@ -204,6 +260,7 @@ AssetAccountFrame {
         request: dv.historyRequest
         onDismissed: dv.historyRequest = null
     }
+    PurchasePriceSheet { id: purchaseSheet; onSaved: dv.reload() }
 
     // activities
     DepotActivitiesView {

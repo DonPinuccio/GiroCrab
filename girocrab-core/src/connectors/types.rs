@@ -632,6 +632,9 @@ pub struct FetchResult {
     pub balances_reported: Vec<String>,
     /// Credit line (cents, positive) of accounts (external ref) whose issuer reports one (#1143).
     pub credit_limits: Vec<(String, i64)>,
+    /// Amount the bank reports as still available (cents) of accounts (external ref) (#2626).
+    /// An account of the fetch without an entry loses a stored one.
+    pub available_credits: Vec<(String, i64)>,
     /// Securities transactions (buy, sell, dividend …) of depots; added or
     /// refreshed by `(account, external_id)`, never removed.
     pub security_transactions: Vec<RemoteSecurityTransaction>,
@@ -666,6 +669,9 @@ pub struct FetchResult {
     /// Accounts (external refs) whose hold list is not complete this time although
     /// `hold_prefix` is set for the login: their stored holds stay (#2155).
     pub holds_incomplete: Vec<String>,
+    /// Accounts (external refs) whose bookings came via MT940 this time (FinTS
+    /// fallback when camt fails): they may be stored already under a camt id (#2549).
+    pub mt940_accounts: Vec<String>,
     /// Account (external ref) → first day (ISO) the request of its hold list covered.
     /// Bookings of older versions that were holds are looked for from that day (#2155);
     /// without an entry, from the earliest reported booking.
@@ -684,6 +690,9 @@ pub struct FetchResult {
     /// account of a PSD2 consent was fetched): the connection's other
     /// accounts are marked as revoked.
     pub accounts_complete: bool,
+    /// Full offered account references, independent of which account data
+    /// was fetched. Used for pruning deleted entries in the account picker.
+    pub account_inventory: Option<HashSet<String>>,
     /// Bank name for these accounts when it differs from the connector's
     /// generic name (e.g. "C24" for an Enable Banking connection).
     pub bank_name: Option<String>,
@@ -722,6 +731,7 @@ impl FetchResult {
         self.balances_reported.retain(|r| keep(r));
         self.holds_incomplete.retain(|r| keep(r));
         self.credit_limits.retain(|(r, _)| keep(r));
+        self.available_credits.retain(|(r, _)| keep(r));
         self.security_transactions.retain(|t| keep(&t.account_ref));
         self.standing_orders.retain(|o| keep(&o.account_ref));
         self.standing_orders_fetched.retain(|r| keep(r));
@@ -731,6 +741,7 @@ impl FetchResult {
         self.name_updates.retain(|(r, ..)| keep(r));
         self.holds_incomplete.retain(|r| keep(r));
         self.holds_since.retain(|r, _| keep(r));
+        self.mt940_accounts.retain(|r| keep(r));
     }
 
     /// Cuts the result down to one account (external ref, #1124): the
@@ -745,6 +756,7 @@ impl FetchResult {
             .map(|(_, new)| new.clone());
         self.retain_accounts(|r| r == account_ref || renamed.as_deref() == Some(r));
         self.accounts_complete = false;
+        self.account_inventory = None;
         self.single_account = true;
     }
 }

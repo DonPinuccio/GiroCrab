@@ -8,6 +8,7 @@ pub enum Modal {
     Tan,
     Transfer,
     Refunds,
+    ReplaceSplit,
     AddBank,
     Account,
     Offline,
@@ -25,6 +26,7 @@ pub struct Modals {
     pub tan: bool,
     pub transfer: bool,
     pub refunds: bool,
+    pub replace_split: bool,
     pub add_bank: bool,
     pub account: bool,
     pub offline: bool,
@@ -52,6 +54,7 @@ impl Modals {
             (self.categories, Modal::Categories),
             (self.report, Modal::Report),
             (self.about, Modal::About),
+            (self.replace_split, Modal::ReplaceSplit),
             (self.history, Modal::History),
         ]
         .into_iter()
@@ -128,6 +131,18 @@ pub fn normalize_color(input: &str) -> Option<String> {
 /// Position of `hex` in the palette (case-insensitive); `None` = a colour outside the palette.
 pub fn palette_index(palette: &[String], hex: &str) -> Option<usize> {
     palette.iter().position(|p| p.eq_ignore_ascii_case(hex))
+}
+
+/// What picking entry `index` of the role list (`girocrab_core::category_role_choices`, #931)
+/// writes: `Some(role)` for `Vault::set_category_role` (`role` `None` = inherit), `None` = nothing
+/// to do. The entry already checked changes nothing: a new stamp would turn a role nobody chose
+/// into a choice, which imports and updates then leave alone (ADR 0003).
+pub fn role_change(
+    choices: &[girocrab_core::CategoryRoleChoice],
+    index: i32,
+) -> Option<Option<girocrab_core::CategoryRole>> {
+    let choice = choices.get(usize::try_from(index).ok()?)?;
+    (!choice.selected).then_some(choice.role)
 }
 
 /// A name the vault accepts: trimmed, not empty, one line, at most 80 characters.
@@ -329,6 +344,20 @@ mod tests {
     }
 
     #[test]
+    fn replacement_prompt_closes_with_escape_and_blocks_shortcuts() {
+        let mut c = ctx();
+        c.modals.replace_split = true;
+        assert_eq!(
+            route("\u{1b}", false, &c),
+            Some(Command::CloseModal(Modal::ReplaceSplit))
+        );
+        assert_eq!(route("n", true, &c), None);
+        assert_eq!(route("r", true, &c), None);
+        c.modals.refunds = true;
+        assert_eq!(c.modals.top(), Some(Modal::Refunds));
+    }
+
+    #[test]
     fn modal_order() {
         let m = Modals {
             transfer: true,
@@ -431,5 +460,38 @@ mod tests {
     fn only_archived_accounts_can_be_deleted() {
         assert!(!can_delete_account(false));
         assert!(can_delete_account(true));
+    }
+
+    #[test]
+    fn picking_a_role_writes_it_unless_it_is_already_checked() {
+        use girocrab_core::{CategoryRole, category_role_choices};
+        // a sub-category that inherits Consumption: "inherit" is entry 0 and checked
+        let choices = category_role_choices(None, CategoryRole::Consumption, true);
+        let neutral = choices
+            .iter()
+            .position(|c| c.role == Some(CategoryRole::Neutral))
+            .unwrap() as i32;
+        assert_eq!(role_change(&choices, 0), None);
+        assert_eq!(
+            role_change(&choices, neutral),
+            Some(Some(CategoryRole::Neutral))
+        );
+        // the Neutral one it chose: back to inheriting is a change, Neutral again is none
+        let chosen =
+            category_role_choices(Some(CategoryRole::Neutral), CategoryRole::Consumption, true);
+        assert_eq!(role_change(&chosen, 0), Some(None));
+        assert_eq!(role_change(&chosen, neutral), None);
+        // a main category: picking Income writes it
+        let main = category_role_choices(None, CategoryRole::Consumption, false);
+        let income = main
+            .iter()
+            .position(|c| c.role == Some(CategoryRole::Income))
+            .unwrap() as i32;
+        assert_eq!(role_change(&main, 0), None);
+        assert_eq!(role_change(&main, income), Some(Some(CategoryRole::Income)));
+        // no category selected / an index outside the list
+        assert_eq!(role_change(&[], 0), None);
+        assert_eq!(role_change(&choices, -1), None);
+        assert_eq!(role_change(&choices, choices.len() as i32), None);
     }
 }

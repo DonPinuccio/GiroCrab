@@ -915,7 +915,7 @@ fn category_roles_preserve_legacy_builtin_classification_and_kpis() {
 
         let merchants = v.merchant_rules(&db).unwrap();
         let own_ibans = Vault::own_ibans(&db).unwrap();
-        let pair_transfers = Vault::payment_service_transfer_ids(&db).unwrap();
+        let pair_transfers = Vault::pair_transfers(&db).unwrap();
         let loan_links = crate::loans::link_map(&db).unwrap();
         drop(db);
 
@@ -977,11 +977,14 @@ fn category_roles_preserve_legacy_builtin_classification_and_kpis() {
                 let is_own = transfer_cat
                     || (cat_id.is_none()
                         && !matches!(legacy, FlowKind::Investment | FlowKind::Perk)
-                        && (own_iban || pair_transfers.contains(&b.id)));
+                        && (own_iban || pair_transfers.contains_key(&b.id)));
                 if is_own {
                     legacy = FlowKind::Transfer;
                 }
-                if loan_links.contains_key(&b.id) {
+                if loan_links
+                    .get(&b.id)
+                    .is_some_and(|l| l.iter().any(|(u, _)| u.is_empty()))
+                {
                     legacy = FlowKind::Loan;
                 }
                 legacy
@@ -1436,8 +1439,10 @@ fn v47_rearranged_builtins_preserve_legacy_flow_on_upgrade() {
     v.set_category_role(gehalt.id, Some(CategoryRole::Consumption))
         .unwrap();
     assert_eq!(flow_of(plain_debit), FlowKind::Consumption);
+    // money into a Consumption category is a refund, also a salary (ADR 0003 rule 1); it
+    // still marks the pay day
     assert!(booking(salary_tx).is_salary);
-    assert_eq!(flow_of(salary_tx), FlowKind::Income);
+    assert_eq!(flow_of(salary_tx), FlowKind::Consumption);
 
     // `Sparen & Investieren` already under custom root in v47 stays `Consumption`.
     v.set_transaction_category(plain_debit, Some(sparen.id))
@@ -1657,8 +1662,7 @@ fn inherited_role_is_the_parent_effective_role() {
     );
 }
 
-/// The picker offers "inherit" and all six roles; `Income` and `Salary` say that they
-/// have no effect yet (ADR 0003). "Inherit" names the parent, or the default on a main category.
+/// The picker offers "inherit" and all six roles. "Inherit" names the parent, or the default on a main category.
 #[test]
 fn role_choices_offer_inherit_and_every_role() {
     use crate::models::category_role_choices;
@@ -1679,8 +1683,8 @@ fn role_choices_offer_inherit_and_every_role() {
                     true
                 ),
                 (Some(Consumption), "Konsum".into(), false),
-                (Some(Income), "Einkommen (noch ohne Wirkung)".into(), false),
-                (Some(Salary), "Gehalt (noch ohne Wirkung)".into(), false),
+                (Some(Income), "Einkommen".into(), false),
+                (Some(Salary), "Gehalt".into(), false),
                 (Some(Investment), "Investment".into(), false),
                 (Some(Loan), "Darlehen".into(), false),
                 (Some(Neutral), "Neutral".into(), false),
@@ -1709,8 +1713,8 @@ fn role_choices_offer_inherit_and_every_role() {
             [
                 "Same as parent category (currently: Salary)",
                 "Spending",
-                "Income (no effect yet)",
-                "Salary (no effect yet)",
+                "Income",
+                "Salary",
                 "Investment",
                 "Loan",
                 "Neutral",
@@ -1743,4 +1747,41 @@ fn seeded_salary_category_shows_its_role_in_the_picker() {
     let selected: Vec<_> = choices.iter().filter(|c| c.selected).collect();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].role, Some(CategoryRole::Salary));
+}
+
+#[test]
+fn card_payment_with_a_saveback_note_stays_consumption_in_the_starter_category() {
+    // #2583: the starter rule "Saveback|Round up" files a card payment whose
+    // text only notes the earned perk into "Saveback & Round up" (Investment
+    // role); the payment is still consumption.
+    let dir = crate::test_support::TempDir::new("roles-saveback-note");
+    let v = vault(&dir);
+    v.seed_demo_data().unwrap();
+    let booking = v
+        .list_transactions(BookingFilter::default())
+        .unwrap()
+        .transactions
+        .into_iter()
+        .find(|t| t.amount_cents < 0 && t.flow == crate::merchants::FlowKind::Consumption)
+        .unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET counterparty='Rewe', purpose='Saveback · 1%: 0,32 €',
+               booking_text='Saveback · 1%: 0,32 €', counterparty_iban='', category_id=NULL,
+               rule_id=NULL, category_source='none'
+             WHERE id=?1",
+            [booking.id],
+        )
+        .unwrap();
+    v.apply_rules(true).unwrap();
+    let after = v
+        .list_transactions(BookingFilter::default())
+        .unwrap()
+        .transactions
+        .into_iter()
+        .find(|t| t.id == booking.id)
+        .unwrap();
+    assert_eq!(after.category_name, "Saveback & Round up");
+    assert_eq!(after.flow, crate::merchants::FlowKind::Consumption);
 }

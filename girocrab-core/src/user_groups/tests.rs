@@ -7,7 +7,7 @@ use rusqlite::params;
 use crate::models::AccountKind;
 use crate::vault::Vault;
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
+pub(super) fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "gc-groups-{tag}-{}-{}",
         std::process::id(),
@@ -17,7 +17,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn open(dir: &std::path::Path, file: &str) -> Arc<Vault> {
+pub(super) fn open(dir: &std::path::Path, file: &str) -> Arc<Vault> {
     Vault::open(dir.join(file).to_string_lossy().into(), vec![7u8; 32]).unwrap()
 }
 
@@ -1485,14 +1485,15 @@ fn archived_account_keeps_group_and_history_but_leaves_total_and_rules() {
         db.execute("INSERT INTO categories(name) VALUES ('Essen')", [])
             .unwrap();
     }
-    let total = |v: &Vault| {
-        v.balance_history(vec![], 1)
+    let current_total = |v: &Vault| -> i64 {
+        v.list_accounts()
             .unwrap()
-            .last()
-            .unwrap()
-            .balance_cents
+            .into_iter()
+            .filter(|a| a.in_total && a.currency == "EUR")
+            .map(|a| a.balance_cents)
+            .sum()
     };
-    assert_eq!(total(&v), 5_050_00);
+    assert_eq!(current_total(&v), 5_050_00);
     assert!(v.set_account_archived(999, true).is_err());
 
     v.set_account_archived(ids[1], true).unwrap();
@@ -1504,11 +1505,21 @@ fn archived_account_keeps_group_and_history_but_leaves_total_and_rules() {
         .unwrap();
     let since = depot.archived_unix.expect("archived");
     assert!(!depot.in_total);
+    assert!(
+        depot.in_history,
+        "archived account stays eligible for history"
+    );
     assert_eq!(depot.transaction_count, 1, "bookings kept");
     assert_eq!(
-        total(&v),
+        current_total(&v),
         50_00,
-        "archived account leaves the overall total"
+        "archived account leaves the current overall total"
+    );
+    // leaves today's aggregate chart point immediately (#2781), while keeping pre-archive history
+    let agg = v.balance_history(vec![], 3).unwrap();
+    assert_eq!(
+        agg.iter().map(|p| p.balance_cents).collect::<Vec<_>>(),
+        vec![5_070_00, 5_050_00, 50_00]
     );
     // still a member of its group, but no longer in its sum (GiroCrab/GiroCrab#208);
     // an explicit selection keeps its history
@@ -1559,7 +1570,7 @@ fn archived_account_keeps_group_and_history_but_leaves_total_and_rules() {
     // reactivated: back in the total, rules apply again
     v.set_account_archived(ids[1], false).unwrap();
     assert_eq!(archived(&v, "Depot"), None);
-    assert_eq!(total(&v), 5_050_00);
+    assert_eq!(current_total(&v), 5_050_00);
     assert_eq!(v.apply_rules(false).unwrap(), 1);
     assert_eq!(cats(&v)[0].1, Some(cat));
     let _ = std::fs::remove_dir_all(dir);
@@ -2246,6 +2257,297 @@ fn the_same_kind_or_owner_again_is_no_edit() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #2607: an account the bank delivers without IBAN takes one the user types in (checked
+/// and normalised); it then counts as own IBAN. A bank's IBAN cannot be changed.
+#[test]
+fn a_typed_iban_is_checked_and_a_bank_iban_stays() {
+    let dir = temp_dir("iban-typed");
+    let a = open(&dir, "a.db");
+    let ia = seed(&a);
+    a.db()
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET iban = 'DE89370400440532013000' WHERE id = ?1",
+            [ia[2]],
+        )
+        .unwrap();
+    assert!(account(&a, "Giro").iban_editable);
+    assert!(!account(&a, "Visa").iban_editable);
+
+    assert!(a.set_account_iban(ia[0], "DE00 1234".into()).is_err());
+    assert!(
+        a.set_account_iban(ia[0], "DE89 3704 0044 0532 0130 00".into())
+            .is_err(),
+        "the IBAN of another own account"
+    );
+    assert_eq!(account(&a, "Giro").iban, "");
+    a.set_account_iban(ia[0], " de02 1203 0000 0000 2020 51 ".into())
+        .unwrap();
+    assert_eq!(account(&a, "Giro").iban, "DE02120300000000202051");
+    assert!(account(&a, "Giro").iban_editable);
+    let own = Vault::own_ibans(&a.db().unwrap()).unwrap();
+    assert!(own.contains("DE02120300000000202051"));
+
+    assert!(
+        a.set_account_iban(ia[2], "DE02120300000000202051".into())
+            .is_err()
+    );
+    assert!(a.set_account_iban(ia[2], String::new()).is_err());
+    assert_eq!(account(&a, "Visa").iban, "DE89370400440532013000");
+    assert!(a.set_account_iban(999, String::new()).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2607: a typed-in IBAN and its removal reach the other device like the owner, but never
+/// replace an IBAN the other device has from its bank.
+#[test]
+fn a_typed_iban_syncs_but_never_replaces_a_bank_iban() {
+    let dir = temp_dir("iban-sync");
+    let key = vec![7u8; 32];
+    let a = open(&dir, "a.db");
+    let b = open(&dir, "b.db");
+    let ia = seed(&a);
+    let ib = seed(&b);
+    b.db()
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET iban = 'DE89370400440532013000' WHERE id = ?1",
+            [ib[2]],
+        )
+        .unwrap();
+    a.set_account_iban(ia[0], "DE02120300000000202051".into())
+        .unwrap();
+    a.set_account_iban(ia[2], "DE75512108001245126199".into())
+        .unwrap();
+    tick();
+    let st = b.merge_other_vault(a.file_path(), key.clone()).unwrap();
+    assert!(st.groups_updated > 0, "a merge that only brings it reloads");
+    assert_eq!(account(&b, "Giro").iban, "DE02120300000000202051");
+    assert!(account(&b, "Giro").iban_editable);
+    assert_eq!(account(&b, "Visa").iban, "DE89370400440532013000");
+
+    b.set_account_iban(ib[0], String::new()).unwrap();
+    tick();
+    sync_both_ways(&a, &b);
+    assert_eq!(account(&a, "Giro").iban, "");
+    let st = a.merge_other_vault(b.file_path(), key).unwrap();
+    assert_eq!(st.groups_updated, 0, "merging again changes nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2607 review: two devices that typed one IBAN into two different accounts end with
+/// it on the newer one only, in either merge order.
+#[test]
+fn one_iban_typed_into_two_accounts_stays_on_the_newer_one() {
+    for a_first in [true, false] {
+        let dir = temp_dir("iban-twice");
+        let a = open(&dir, "a.db");
+        let b = open(&dir, "b.db");
+        let ia = seed(&a);
+        let ib = seed(&b);
+        a.set_account_iban(ia[0], "DE02120300000000202051".into())
+            .unwrap();
+        tick();
+        b.set_account_iban(ib[2], "DE02120300000000202051".into())
+            .unwrap();
+        tick();
+        if a_first {
+            sync_both_ways(&a, &b);
+        } else {
+            sync_both_ways(&b, &a);
+        }
+        for v in [&a, &b] {
+            assert_eq!(account(v, "Giro").iban, "", "a_first: {a_first}");
+            assert_eq!(account(v, "Visa").iban, "DE02120300000000202051");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// #2607 review: one IBAN typed into two accounts under the same stamp ends on the
+/// account with the smaller reference (Giro `A1`, not Visa `A3`), on both devices.
+#[test]
+fn one_iban_typed_into_two_accounts_under_one_stamp_stays_on_one() {
+    for a_first in [true, false] {
+        let dir = temp_dir("iban-tie");
+        let a = open(&dir, "a.db");
+        let b = open(&dir, "b.db");
+        seed(&a);
+        seed(&b);
+        for (v, name) in [(&a, "Giro"), (&b, "Visa")] {
+            v.db()
+                .unwrap()
+                .execute(
+                    "UPDATE accounts SET iban = 'DE02120300000000202051', iban_ms = 5000 WHERE name = ?1",
+                    [name],
+                )
+                .unwrap();
+        }
+        if a_first {
+            sync_both_ways(&a, &b);
+        } else {
+            sync_both_ways(&b, &a);
+        }
+        for v in [&a, &b] {
+            assert_eq!(account(v, "Giro").iban, "DE02120300000000202051");
+            assert_eq!(account(v, "Visa").iban, "", "a_first: {a_first}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Sets IBAN `DE02120300000000202051` as typed under stamp 5000 on the account `name`.
+fn type_iban_at_5000(v: &Vault, name: &str) {
+    v.db()
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET iban = 'DE02120300000000202051', iban_ms = 5000 WHERE name = ?1",
+            [name],
+        )
+        .unwrap();
+}
+
+/// #2607 review: an equal stamp no reference decides (the same reference on two logins)
+/// clears the IBAN on both accounts instead of leaving it on two, on both devices.
+#[test]
+fn one_iban_typed_under_one_stamp_into_two_logins_with_one_reference_is_cleared() {
+    for a_first in [true, false] {
+        let dir = temp_dir("iban-tie-ref");
+        let a = open(&dir, "a.db");
+        let b = open(&dir, "b.db");
+        for v in [&a, &b] {
+            seed(v);
+            v.db()
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO bank_connections(connector, display_name, login_name)
+                         VALUES ('fints:87654321', 'Bank 2', 'me');
+                     INSERT INTO accounts(connection_id, group_id, external_ref, name, kind)
+                         VALUES (last_insert_rowid(), (SELECT id FROM account_groups WHERE name = 'G'),
+                                 'A1', 'Giro 2', 'checking');",
+                )
+                .unwrap();
+        }
+        type_iban_at_5000(&a, "Giro");
+        type_iban_at_5000(&b, "Giro 2");
+        if a_first {
+            sync_both_ways(&a, &b);
+        } else {
+            sync_both_ways(&b, &a);
+        }
+        for v in [&a, &b] {
+            assert_eq!(account(v, "Giro").iban, "", "a_first: {a_first}");
+            assert_eq!(account(v, "Giro 2").iban, "", "a_first: {a_first}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// #2607 review: one account under different references on the two devices (#537) can
+/// make each device keep the IBAN on another account when both merge at once; the next
+/// sync clears both, and no two accounts are left holding it.
+#[test]
+fn a_tie_decided_differently_on_two_devices_leaves_no_doubled_iban() {
+    let dir = temp_dir("iban-tie-two-refs");
+    let a = open(&dir, "a.db");
+    let b = open(&dir, "b.db");
+    seed(&a);
+    seed(&b);
+    // Visa sorts after Giro on a, before it on b
+    for (v, visa_ref) in [(&a, "A3"), (&b, "A0")] {
+        v.db()
+            .unwrap()
+            .execute(
+                "UPDATE accounts SET account_number = '4711', external_ref = ?1 WHERE name = 'Visa'",
+                [visa_ref],
+            )
+            .unwrap();
+    }
+    type_iban_at_5000(&a, "Giro");
+    type_iban_at_5000(&b, "Visa");
+    // both merge the other's state at the same time
+    let (a0, b0) = (dir.join("a0.db"), dir.join("b0.db"));
+    a.write_snapshot(a0.to_string_lossy().into()).unwrap();
+    b.write_snapshot(b0.to_string_lossy().into()).unwrap();
+    a.merge_peer_snapshot(b0.to_string_lossy().into()).unwrap();
+    b.merge_peer_snapshot(a0.to_string_lossy().into()).unwrap();
+    sync_both_ways(&a, &b);
+    for v in [&a, &b] {
+        assert_eq!(account(v, "Giro").iban, "");
+        assert_eq!(account(v, "Visa").iban, "");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2607 review: a bank's IBAN written with other spaces (U+00A0) is still the IBAN
+/// of that account: typing it into another one is refused.
+#[test]
+fn a_bank_iban_with_other_spaces_is_not_typed_into_a_second_account() {
+    let dir = temp_dir("iban-nbsp");
+    let a = open(&dir, "a.db");
+    let ia = seed(&a);
+    a.db()
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET iban = 'DE89\u{a0}3704\u{a0}0044\u{a0}0532\u{a0}0130\u{a0}00' WHERE id = ?1",
+            [ia[2]],
+        )
+        .unwrap();
+    assert!(
+        a.set_account_iban(ia[0], "DE89370400440532013000".into())
+            .is_err()
+    );
+    assert_eq!(account(&a, "Giro").iban, "");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2607 review: the same account under another reference of the login (#537) is
+/// still found by its number after one device typed an IBAN into it, also when the
+/// other device has that IBAN from its bank, in both merge directions.
+#[test]
+fn a_typed_iban_does_not_split_an_account_fetched_another_way() {
+    for (bank_iban_on_b, into_b) in [(false, true), (false, false), (true, true), (true, false)] {
+        let dir = temp_dir("iban-other-ref");
+        let a = open(&dir, "a.db");
+        let b = open(&dir, "b.db");
+        let ia = seed(&a);
+        seed(&b);
+        for (v, ext) in [(&a, "A1"), (&b, "FINTS-A1")] {
+            v.db()
+                .unwrap()
+                .execute(
+                    "UPDATE accounts SET account_number = '1234567', external_ref = ?1 WHERE name = 'Giro'",
+                    [ext],
+                )
+                .unwrap();
+        }
+        if bank_iban_on_b {
+            b.db()
+                .unwrap()
+                .execute(
+                    "UPDATE accounts SET iban = 'DE02120300000000202051' WHERE name = 'Giro'",
+                    [],
+                )
+                .unwrap();
+        }
+        a.set_account_iban(ia[0], "DE02120300000000202051".into())
+            .unwrap();
+        let (into, from) = if into_b { (&b, &a) } else { (&a, &b) };
+        into.merge_other_vault(from.file_path(), vec![7u8; 32])
+            .unwrap();
+        let giros: Vec<_> = into
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.name == "Giro")
+            .collect();
+        let case = format!("bank IBAN on b: {bank_iban_on_b}, into b: {into_b}");
+        assert_eq!(giros.len(), 1, "no second account ({case})");
+        assert_eq!(giros[0].iban, "DE02120300000000202051", "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// #2164: two devices with different values under the same stamp end up with
 /// the same one (the larger value), and further merges change nothing.
 #[test]
@@ -2516,5 +2818,235 @@ fn edits_do_not_reach_a_locally_deleted_account() {
         )
         .unwrap();
     assert_eq!((owner.as_str(), owner_ms), ("", 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Each group as "Parent › Name: accounts" (accounts sorted), sorted by path.
+fn paths(v: &Vault) -> Vec<String> {
+    let gs = v.list_user_groups().unwrap();
+    let name_of = |uuid: &str| gs.iter().find(|g| g.uuid == uuid).unwrap().name.clone();
+    let mut out: Vec<(String, String)> = gs
+        .iter()
+        .filter(|g| !g.is_ungrouped)
+        .map(|g| {
+            let mut accs: Vec<&str> = g.accounts.iter().map(|a| a.name.as_str()).collect();
+            accs.sort_unstable();
+            let path = match &g.parent_uuid {
+                Some(p) => format!("{} › {}", name_of(p), g.name),
+                None => g.name.clone(),
+            };
+            (path, accs.join(", "))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(p, a)| format!("{p}: {a}")).collect()
+}
+
+/// #2627: groups in different parents may share a name, siblings may not.
+#[test]
+fn same_name_groups_in_different_parents() {
+    let dir = temp_dir("samename-parents");
+    let v = open(&dir, "a.db");
+    let ids = seed(&v);
+    let new = |n: &str| v.create_user_group(n.into(), "folder".into()).unwrap();
+    let (giro, depots) = (new("Girokonten"), new("Depots"));
+    let closed_giro = new("Aufgelöst");
+    v.set_user_group_parent(closed_giro.clone(), Some(giro.clone()))
+        .unwrap();
+    // the name is free at the top level again
+    let closed_depots = new("aufgelöst");
+    v.set_user_group_parent(closed_depots.clone(), Some(depots.clone()))
+        .unwrap();
+    v.move_account_to_group(ids[0], Some(closed_giro.clone()), None)
+        .unwrap();
+    v.move_account_to_group(ids[1], Some(closed_depots.clone()), None)
+        .unwrap();
+    let top = new("Aufgelöst");
+    assert_eq!(
+        paths(&v),
+        s(&[
+            "Aufgelöst: ",
+            "Depots: ",
+            "Depots › aufgelöst: Depot",
+            "Girokonten: ",
+            "Girokonten › Aufgelöst: Giro",
+        ])
+    );
+    // siblings still can't share one: not by creating, moving or renaming
+    assert!(
+        v.create_user_group("AUFGELöST".into(), "folder".into())
+            .is_err()
+    );
+    assert!(
+        v.set_user_group_parent(top.clone(), Some(giro.clone()))
+            .is_err()
+    );
+    assert!(
+        v.update_user_group(top.clone(), "depots".into(), "folder".into(), true)
+            .is_err()
+    );
+    assert!(
+        v.update_user_group(
+            closed_depots.clone(),
+            "AUFGELöST".into(),
+            "folder".into(),
+            true
+        )
+        .is_ok(),
+        "a case-only rename of a subgroup"
+    );
+    // a subgroup may take a name that only another parent has
+    let other = new("Alt");
+    v.set_user_group_parent(other.clone(), Some(depots.clone()))
+        .unwrap();
+    v.update_user_group(other, "Aufgelöst".into(), "folder".into(), true)
+        .expect_err("a sibling has the name");
+    v.update_user_group(top, "Alt".into(), "folder".into(), true)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2627: the merge combines same-name groups only in the same parent. Two
+/// devices' "Girokonten" become one, and so do the "Aufgelöst" groups in them
+/// once their parents are one; the "Aufgelöst" in "Depots" stays apart.
+#[test]
+fn sync_combines_same_name_groups_only_in_the_same_parent() {
+    let dir = temp_dir("samename-sync");
+    let key = vec![7u8; 32];
+    let (a, b) = (open(&dir, "a.db"), open(&dir, "b.db"));
+    let (ia, ib) = (seed(&a), seed(&b));
+    let nested = |v: &Vault, parent: &str, name: &str| {
+        let p = v.create_user_group(parent.into(), "folder".into()).unwrap();
+        let c = v.create_user_group(name.into(), "folder".into()).unwrap();
+        v.set_user_group_parent(c.clone(), Some(p)).unwrap();
+        c
+    };
+    let a_closed = nested(&a, "Girokonten", "Aufgelöst");
+    a.move_account_to_group(ia[0], Some(a_closed), None)
+        .unwrap();
+    tick();
+    let b_closed = nested(&b, "Girokonten", "Aufgelöst");
+    let b_depot = nested(&b, "Depots", "Aufgelöst");
+    b.move_account_to_group(ib[2], Some(b_closed), None)
+        .unwrap();
+    b.move_account_to_group(ib[1], Some(b_depot), None).unwrap();
+
+    a.merge_other_vault(b.file_path(), key.clone()).unwrap();
+    b.merge_other_vault(a.file_path(), key.clone()).unwrap();
+    for v in [&a, &b] {
+        assert_eq!(
+            paths(v),
+            s(&[
+                "Depots: ",
+                "Depots › Aufgelöst: Depot",
+                "Girokonten: ",
+                "Girokonten › Aufgelöst: Giro, Visa",
+            ])
+        );
+    }
+    assert_eq!(synced_state(&a), synced_state(&b));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2627: deleting or combining a group brings its subgroups next to others;
+/// one with the same name there is combined with it, accounts and all.
+#[test]
+fn delete_and_merge_combine_same_name_subgroups() {
+    let dir = temp_dir("samename-delete");
+    let v = open(&dir, "a.db");
+    let ids = seed(&v);
+    let new = |n: &str| v.create_user_group(n.into(), "folder".into()).unwrap();
+    let (giro, depots, cards) = (new("Girokonten"), new("Depots"), new("Karten"));
+    for (parent, account) in [(&giro, ids[0]), (&depots, ids[1]), (&cards, ids[2])] {
+        let closed = new("Aufgelöst");
+        v.set_user_group_parent(closed.clone(), Some(parent.clone()))
+            .unwrap();
+        v.move_account_to_group(account, Some(closed), None)
+            .unwrap();
+    }
+    v.merge_user_groups(depots, giro.clone()).unwrap();
+    assert_eq!(
+        paths(&v),
+        s(&[
+            "Girokonten: ",
+            "Girokonten › Aufgelöst: Depot, Giro",
+            "Karten: ",
+            "Karten › Aufgelöst: Visa",
+        ])
+    );
+    // "Karten › Aufgelöst" moves up to the top level, where no group has its name
+    v.delete_user_group(cards).unwrap();
+    assert_eq!(
+        paths(&v),
+        s(&[
+            "Aufgelöst: Visa",
+            "Girokonten: ",
+            "Girokonten › Aufgelöst: Depot, Giro",
+        ])
+    );
+    // deleting "Girokonten" brings its "Aufgelöst" next to that one
+    v.delete_user_group(giro).unwrap();
+    assert_eq!(paths(&v), s(&["Aufgelöst: Depot, Giro, Visa"]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #2627 review: two devices nesting P and Q into each other leave a parent
+/// loop in the stored data, shown cut at P (P on top, Q inside it). A group in
+/// Q may then be called "P". Moving Q elsewhere would open the loop and put P
+/// next to it, so that move is refused and nothing changes.
+#[test]
+fn move_that_opens_a_parent_loop_beside_a_namesake_is_refused() {
+    let dir = temp_dir("samename-loop");
+    let (a, b) = (open(&dir, "a.db"), open(&dir, "b.db"));
+    let p = group_with_uuid(&a, "P", "10000000-0000-4000-8000-000000000000");
+    let q = group_with_uuid(&a, "Q", "20000000-0000-4000-8000-000000000000");
+    let c = a.create_user_group("C".into(), "folder".into()).unwrap();
+    sync_both_ways(&a, &b);
+    a.set_user_group_parent(p.clone(), Some(q.clone())).unwrap();
+    tick();
+    b.set_user_group_parent(q.clone(), Some(p)).unwrap();
+    tick();
+    sync_both_ways(&a, &b);
+    let d = a.create_user_group("D".into(), "folder".into()).unwrap();
+    a.set_user_group_parent(d.clone(), Some(q.clone())).unwrap();
+    a.update_user_group(d, "P".into(), "folder".into(), true)
+        .unwrap();
+    let before = paths(&a);
+    assert_eq!(before, s(&["C: ", "P: ", "P › Q: ", "Q › P: "]));
+    assert!(a.set_user_group_parent(q, Some(c)).is_err());
+    assert_eq!(paths(&a), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #2795, point 4: a name stored with spaces around it (from another device)
+/// counts as taken, as every merge would combine the two anyway.
+#[test]
+fn a_name_stored_with_spaces_is_taken() {
+    let dir = temp_dir("samename-spaces");
+    let v = open(&dir, "a.db");
+    let trips = v
+        .create_user_group("Reisen".into(), "folder".into())
+        .unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "UPDATE user_groups SET name = ' Reisen ' WHERE uuid = ?1",
+            [&trips],
+        )
+        .unwrap();
+    assert!(
+        v.create_user_group("reisen".into(), "folder".into())
+            .is_err()
+    );
+    let other = v
+        .create_user_group("Urlaub".into(), "folder".into())
+        .unwrap();
+    assert!(
+        v.update_user_group(other, "Reisen".into(), "folder".into(), true)
+            .is_err()
+    );
+    // the group itself keeps its name
+    v.update_user_group(trips, "Reisen".into(), "folder".into(), true)
+        .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
