@@ -1992,8 +1992,8 @@ fn without_card_issuer(counterparty: &str) -> &str {
     let len = CARD_ISSUER_SUFFIX.len();
     match trimmed.len().checked_sub(len) {
         Some(cut)
-            if cut > 0
-                && trimmed.is_char_boundary(cut)
+            if trimmed.is_char_boundary(cut)
+                && !trimmed[..cut].trim().is_empty()
                 && trimmed[cut..].eq_ignore_ascii_case(CARD_ISSUER_SUFFIX) =>
         {
             &trimmed[..cut]
@@ -2134,6 +2134,11 @@ mod tests {
         );
         assert_eq!(
             MerchantResolver::resolve("DEUTSCHE KREDITBANK AG", "Cashback").key,
+            "dkb"
+        );
+        // nothing but blanks before the suffix: the bank, not an empty counterparty
+        assert_eq!(
+            MerchantResolver::resolve("   / Deutsche Kreditbank AG", "").key,
             "dkb"
         );
     }
