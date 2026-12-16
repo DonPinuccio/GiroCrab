@@ -38,6 +38,7 @@ fn connector_domain(connector: ConnectorKind) -> Option<&'static str> {
         Kontist => "kontist.com",
         Finpension => "finpension.ch",
         AmericanExpress => "americanexpress.com",
+        Edenred => "edenred.de",
         _ => return None,
     })
 }
@@ -93,6 +94,13 @@ pub fn institution_domain(
         // connector or the import gave it, never the user's own label (`bank_label`).
         return bank_domain_by_name(&bank_name);
     };
+    // comdirect shares COBA with Commerzbank. Its eight-character BIC also covers branch codes.
+    if bic
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case("COBADEHD"))
+    {
+        return Some("comdirect.de".to_string());
+    }
     if let Some(code) = bic.get(..4)
         && let Some((_, domain)) = BY_BIC_INSTITUTION
             .iter()
@@ -123,13 +131,18 @@ fn payment_service_domain(kind: AccountKind, bank_name: &str) -> Option<String> 
         .map(|(_, d)| (*d).to_string())
 }
 
-/// A local institute (Sparkasse Frankfurt, Volksbank Göttingen) shows the logo of its group.
+/// A local institute (Sparkasse Frankfurt, Volksbank Göttingen, Sparda-Bank Hessen) shows the logo
+/// of its group.
 /// Matched on the bank's name in the Bundesbank directory, not on what the user typed. The words are
 /// narrow on purpose: a Bausparkasse is no Sparkasse, and anything else stays unmapped.
 fn group_brand_domain(directory_name: &str) -> Option<String> {
     let name = directory_name.to_lowercase();
     if name.contains("sparkasse") && !name.contains("bausparkasse") {
         return Some("sparkasse.de".to_string());
+    }
+    // the Sparda-Banks share the cooperative BIC code GENO, so only their name tells them apart
+    if name.contains("sparda") {
+        return Some("sparda.de".to_string());
     }
     ["volksbank", "raiffeisenbank", "vr bank", "vr-bank"]
         .iter()
@@ -185,6 +198,14 @@ mod tests {
             domain(Some(SchwaebischHall), AccountKind::Loan, "", "").as_deref(),
             Some("schwaebisch-hall.de")
         );
+        assert_eq!(
+            domain(Some(Edenred), AccountKind::PaymentService, "", "").as_deref(),
+            Some("edenred.de")
+        );
+        assert_eq!(
+            institution_domain_for_connection(Edenred).as_deref(),
+            Some("edenred.de")
+        );
     }
 
     #[test]
@@ -204,6 +225,17 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn comdirect_bic_with_or_without_branch_maps_to_comdirect() {
+        let fints = Some(ConnectorKind::FinTsGeneric);
+        for iban in ["DE60200411770000000001", "DE78200411110000000001"] {
+            assert_eq!(
+                domain(fints, AccountKind::Checking, iban, "").as_deref(),
+                Some("comdirect.de")
+            );
+        }
     }
 
     #[test]
@@ -249,6 +281,10 @@ mod tests {
             Some("vr.de")
         );
         assert_eq!(
+            group_brand_domain("Sparda-Bank Hessen").as_deref(),
+            Some("sparda.de")
+        );
+        assert_eq!(
             group_brand_domain("Landesbausparkasse Hessen-Thüringen"),
             None
         );
@@ -265,6 +301,17 @@ mod tests {
         assert_eq!(
             domain(None, AccountKind::Checking, "DE93520900000000012345", "").as_deref(),
             Some("vr.de")
+        );
+        // Sparda-Bank Hessen: a cooperative BIC code (GENO), its own group
+        assert_eq!(
+            domain(
+                Some(ConnectorKind::FinTsGeneric),
+                AccountKind::Checking,
+                "DE86500905000000012345",
+                ""
+            )
+            .as_deref(),
+            Some("sparda.de")
         );
     }
 
