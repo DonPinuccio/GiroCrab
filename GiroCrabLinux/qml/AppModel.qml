@@ -423,7 +423,8 @@ QtObject {
         const a = p.split(":")
         switch (a[0]) {
         case "all": return qsTr("Gesamter Zeitraum")
-        case "days": return qsTr("%1 Tage").arg(a[1])
+        // the chart chips' "3J" (ChartPeriodChips): whole years by name
+        case "days": return Number(a[1]) >= 730 && Number(a[1]) % 365 === 0 ? qsTr("%1 Jahre").arg(Number(a[1]) / 365) : qsTr("%1 Tage").arg(a[1])
         case "months12": return qsTr("12 Monate")
         case "sinceSalary": return qsTr("Seit letztem Gehalt")
         case "month": return new Date(Number(a[1]), Number(a[2]) - 1, 1).toLocaleDateString(Fmt.locale, "MMMM yyyy")
@@ -619,6 +620,7 @@ QtObject {
         // their bookings are the previous vault's: a confirmation must not write them here
         newCategoryRequest = null
         splitCategoryRequest = null
+        coverageAccountIds = null
         UndoManager.busy = false
         dropPendingPage()   // a "load more" page of the previous vault must not land in this list
         // a Strg+A waiting at lock or switch time must not run on the next vault's list (#1696)
@@ -2495,6 +2497,7 @@ QtObject {
         return true
     }
     function connectionStatus(id) { return run(() => core("connection_status", { connection_id: id })) || null }
+    function exportConnectionCapabilities(id) { return run(() => core("export_connection_capabilities", { connection_id: id })) || null }
     /// Amex / Amazon Visa / FNZ / Quirion / Schwäbisch Hall / EquatePlus / Amazon orders: embedded web-portal login.
     function usesPortal(c) { return usesPortalLogin(c) }   // MARK: Web logins
 
@@ -3496,6 +3499,8 @@ QtObject {
     // MARK: - Vermögen (WealthView.swift) and Sachwerte (AppModel+Assets.swift)
     /// WealthScope: segmented control of the wealth view, in the toolbar instead of the booking scope.
     property string wealthScope: "all"
+    /// `wealthShowsDistributions` (#3070): Vermögen › Wertpapiere shows „Ausschüttungen“ instead of „Bestand“.
+    property bool wealthShowsDistributions: false
     readonly property var wealthScopes: [
         { id: "all", title: qsTr("Alles") }, { id: "cash", title: qsTr("Cash") },
         { id: "securities", title: qsTr("Wertpapiere") }, { id: "tangibles", title: qsTr("Sachwerte") }
@@ -4475,6 +4480,8 @@ QtObject {
     property var rules: []
     /// NewCategoryRequest: `{ parent: id | null }`, null = no sheet.
     property var newCategoryRequest: null
+    /// "Datenlage …" (DepotHistoryCoverageSheet.qml, #2725): the depots shown ([] = all), null = closed.
+    property var coverageAccountIds: null
     /// Category whose "Umbenennen …" / "Kategorie löschen …" dialog is open.
     property var renameCategoryTarget: null
     property var deleteCategoryTarget: null
@@ -4910,7 +4917,7 @@ QtObject {
         coreAsync("list_transactions", { filter: filter }, page => {
             if (gen !== vaultGeneration) { done(null); return }
             // with the KPI share of every row: the printout takes income and expenses from the core
-            withKpi(page.transactions, gen, bookings => done(printReportOf({ transactions: bookings }, filter)), e => {
+            withKpi(page.transactions, filter, gen, bookings => done(printReportOf({ transactions: bookings }, filter)), e => {
                 if (e) {
                     errorTitle = qsTr("Drucken nicht möglich")
                     errorMessage = parseCoreError(e).message
@@ -4926,10 +4933,11 @@ QtObject {
             done(null)
         })
     }
-    /// `done(bookings)`: the bookings with their `kpi` (`BookingKpiShare`, ADR 0003), read off the
-    /// GUI thread; `failed("")` for a vault that is no longer shown.
-    function withKpi(bookings, gen, done, failed) {
-        coreAsync("booking_kpi_shares", { ids: bookings.map(b => b.id) }, shares => {
+    /// `done(bookings)`: the bookings with their `kpi` (`BookingKpiShare`, ADR 0003), split
+    /// bookings narrowed by `filter` as in the printout (#1662), read off the GUI thread;
+    /// `failed("")` for a vault that is no longer shown.
+    function withKpi(bookings, filter, gen, done, failed) {
+        coreAsync("booking_kpi_shares_for_filter", { ids: bookings.map(b => b.id), filter: filter }, shares => {
             if (gen !== vaultGeneration) { failed(""); return }
             const byId = {}
             for (const s of shares) byId[s.booking_id] = s
@@ -6086,6 +6094,7 @@ QtObject {
         case "vermoegen": case "vermögen": case "wealth": sidebarSelection = "wealth"; break
         case "vermoegen-cash": sidebarSelection = "wealth"; wealthScope = "cash"; break
         case "vermoegen-wertpapiere": sidebarSelection = "wealth"; wealthScope = "securities"; break
+        case "vermoegen-ausschuettungen": sidebarSelection = "wealth"; wealthScope = "securities"; wealthShowsDistributions = true; break
         case "vermoegen-sachwerte": sidebarSelection = "wealth"; wealthScope = "tangibles"; break
         case "geplant": case "planned": sidebarSelection = "planned"; break
         case "lastschriften": case "debits": sidebarSelection = "directDebits"; break
@@ -6096,8 +6105,9 @@ QtObject {
         if (account) {
             sidebarSelection = "account:" + account.id
             selectedBookingID = null
-            // --depot-tab activities: a securities depot on its activities tab (#564)
-            if (launchValue("--depot-tab") === "activities") DepotState.depotTab = "activities"
+            // --depot-tab activities|distributions|plans: a securities depot on that tab (#564, #3070, #3019)
+            const tab = launchValue("--depot-tab")
+            if (DepotState.depotTabs.some(t => t.id === tab)) DepotState.depotTab = tab
         }
         switch (launchValue("--demo-filter")) {
         case "income": directionFilter = "Income"; break

@@ -3664,6 +3664,17 @@
         }
       }
     },
+    "API-Schlüssel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key"
+          }
+        }
+      }
+    },
     "API-Schlüssel (wird nicht gespeichert)" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6617,6 +6628,16 @@
         }
       }
     },
+    "Ansichtsfilter" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View filter"
+          }
+        }
+      }
+    },
     "Ansichtsfilter in der Mitte anzeigen" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -8396,6 +8417,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Search bank, bank code or IBAN…"
+          }
+        }
+      }
+    },
+    "Bank-Fähigkeiten kopieren" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy bank capabilities"
+          }
+        }
+      }
+    },
+    "Bank-Fähigkeiten kopiert" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bank capabilities copied"
           }
         }
       }
@@ -10490,6 +10531,17 @@
         }
       }
     },
+    "Bitte das zu speichernde Passwort eingeben." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Please enter the password to be stored."
+          }
+        }
+      }
+    },
     "Bitte den Advanzia-Benutzernamen eintragen." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11201,6 +11253,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Type"
+          }
+        }
+      }
+    },
+    "Buchungsart-Filter" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transaction direction filter"
           }
         }
       }
@@ -18276,6 +18338,16 @@
         }
       }
     },
+    "Fester Zwischenraum" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fixed space"
+          }
+        }
+      }
+    },
     "Festgeld" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -20496,13 +20568,13 @@
         }
       }
     },
-    "GiroCrab ruft comdirect danach per FinTS ab. Die Bankleitzahl kommt aus der IBAN Ihrer Konten. Beim ersten Abruf werden PIN und Freigabe in der App erneut abgefragt." : {
+    "GiroCrab ruft comdirect danach per FinTS ab. Die Bankleitzahl kommt aus der IBAN Ihrer Konten. Beim ersten Abruf werden PIN und Freigabe in der App erneut abgefragt. Er holt auch ältere Umsätze und kann länger dauern. Für Umsätze, die mehr als 90 Tage zurückliegen, verlangt die Bank meist eine TAN." : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GiroCrab then fetches comdirect via FinTS. The bank code is taken from your accounts' IBAN. The first update asks for your PIN and approval in the app again."
+            "value" : "GiroCrab then fetches comdirect via FinTS. The bank code is taken from your accounts' IBAN. The first update asks for your PIN and approval in the app again. It also fetches older transactions and may take longer. For transactions more than 90 days old, the bank usually asks for a TAN."
           }
         }
       }
@@ -26318,6 +26390,16 @@
         }
       }
     },
+    "Kopiert unterstützte Bank-Funktionen (ohne Zugangsdaten/IBANs; vor dem Teilen kurz prüfen)." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copies supported bank features (omits credentials/IBANs; please review before sharing)."
+          }
+        }
+      }
+    },
     "Korb" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -29250,6 +29332,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Natural search"
+          }
+        }
+      }
+    },
+    "Navigation" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Navigation"
           }
         }
       }
@@ -35495,6 +35587,26 @@
         }
       }
     },
+    "Seitenleiste ausblenden" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide Sidebar"
+          }
+        }
+      }
+    },
+    "Seitenleiste einblenden" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Sidebar"
+          }
+        }
+      }
+    },
     "Selbst hinzugefügte Rechnungen, Kassenbons und Fotos. PDF oder Foto hierher ziehen: GiroCrab sucht den passenden Umsatz." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -36894,6 +37006,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Search expression"
+          }
+        }
+      }
+    },
+    "Suche" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search"
           }
         }
       }
@@ -43355,6 +43477,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The clipboard contains text – use it as a payment?"
+          }
+        }
+      }
+    },
+    "Zwischenraum entfernen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove space"
+          }
+        }
+      }
+    },
+    "Zwischenraum hinzufügen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add space"
           }
         }
       }

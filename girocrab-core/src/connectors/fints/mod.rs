@@ -44,6 +44,7 @@
 mod accounts;
 pub mod bank_keys;
 mod bpd;
+pub(crate) use bpd::IMPLEMENTED as IMPLEMENTED_SEGMENTS;
 pub mod camt;
 mod debit;
 mod dialog;
@@ -799,6 +800,7 @@ impl BankConnector for FinTsConnector {
             accounts,
             error: list_error,
             complete: inventory_complete,
+            splits,
         } = self.account_list(ctx).await;
         if self.sparkasse_postfach_host().is_some() && !accounts.is_empty() {
             self.st.default_postfach_account = default_postfach_account(&accounts);
@@ -892,7 +894,9 @@ impl BankConnector for FinTsConnector {
             result.account_inventory = Some(labels.iter().cloned().collect());
         }
         for ((acc, upd), label) in accounts.iter().zip(&labels) {
-            if only.is_some_and(|o| o != label) {
+            // the depot half of one bank entry is read with its cash half
+            let with_cash = |o: &str| splits.iter().any(|s| s.cash == o && s.depot == *label);
+            if only.is_some_and(|o| o != label && !with_cash(o)) {
                 continue;
             }
             let allowed = |tx: &str| upd.as_ref().is_none_or(|u| u.allows(tx));
@@ -1297,6 +1301,7 @@ impl BankConnector for FinTsConnector {
                 balance_date,
             });
         }
+        result.depot_splits = splits;
         // said once for the sync, not after every account
         let mut hints: Vec<String> = period_too_long
             .then(|| period_hint().into())
