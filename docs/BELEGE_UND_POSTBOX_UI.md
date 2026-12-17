@@ -107,6 +107,22 @@ den Knopf **„Aus dem Postfach abrufen“** (`AccountDocumentsSheet`). Er öffn
 macht die Nutzerin oder der Nutzer selbst; jedes heruntergeladene PDF landet im Tresor statt im
 Download-Ordner. Die Webansicht deckt der Problembericht selbst ab.
 
+## Verlinkte Belege (#590)
+
+Ein Beleg kann in einem eigenen Archiv bleiben und hängt dann nur als Link an der Buchung. GiroCrab speichert die
+Adresse (`http`/`https`), einen Titel und das Buchungsdatum, nie die Datei, und ruft die Adresse nie selbst ab.
+
+- **Anlegen (Inspektor, „Belege & Abrechnungen“):** „Link hinzufügen …“ öffnet ein Blatt mit Adresse und Titel
+  (`DocumentLinkSheet`); ohne Titel bildet der Kern ihn aus der Adresse. Ein auf die Ablagefläche gezogener
+  Web-Link wird weiterhin nicht angehängt (nur Dateien), ein Link entsteht nur über dieses Blatt.
+- **Zeile:** Symbol `link`, darunter Datum und Host der Adresse statt der Dateigröße (Host `.sensitive()`).
+  Statt der Vorschau öffnet der Knopf (und die Leertaste) den Link im Browser; das Menü hat „Link kopieren“ statt
+  „Im Finder anzeigen“ und „Pfad kopieren“. Es gibt keine Vorschau im Inspektor.
+- **Liste „Belege & Postbox“:** Ein Link erscheint dort wie ein eigener Beleg mit dem Symbol `link`. Statt der
+  Vorschau steht dort „Verlinkter Beleg“ mit „Im Browser öffnen“ (`LinkedDocumentView`); das Kontextmenü hat
+  „Im Browser öffnen“ und „Link kopieren“.
+- **Privatmodus oder gesperrter Tresor:** „Link kopieren“ ist aus, wie „Pfad kopieren“ bei Dateien.
+
 ## Regeln für Änderungen
 
 - **Schrift:** `.appFont(...)`, nicht `.font(...)` (`scripts/lint-fonts.sh`); feste Maße mit Text über `textScale`.
