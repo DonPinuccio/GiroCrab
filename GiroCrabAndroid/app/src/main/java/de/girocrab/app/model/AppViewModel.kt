@@ -1120,16 +1120,33 @@ class AppViewModel(
         "$what: gespeichert, aber die Liste ist veraltet — " +
             (e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
 
-    fun setCategory(bookingId: String, categoryId: String?) = writeThrough(
-        "Kategorie speichern",
-        local = { d ->
-            d.copy(
-                bookings = d.bookings.map {
-                    if (it.id == bookingId) it.copy(categoryId = categoryId, categoryByRule = false) else it
-                },
-            )
-        },
-    ) { v -> v.setTransactionCategory(coreId(bookingId), categoryId?.let(::coreId)) }
+    fun setCategory(bookingId: String, categoryId: String?) {
+        // Eine Splitbuchung hat keine eigene Kategorie: der Kern entfernt die Teile und setzt
+        // die Kategorie atomar (#3148). Die UI fragt vorher nach, hier wird nur der richtige
+        // Kernpfad gewählt — niemals `setTransactionCategory` auf eine Splitbuchung.
+        // Die Entscheidung fällt im queued Write unter writeLock: eine noch laufende
+        // Split-Speicherung kann sonst nach diesem Aufruf im Kern ankommen (#3471 review).
+        writeThrough(
+            "Kategorie speichern",
+            local = { d ->
+                d.copy(
+                    bookings = d.bookings.map {
+                        if (it.id == bookingId) {
+                            it.copy(
+                                categoryId = categoryId, categoryByRule = false,
+                                splits = emptyList(),
+                            )
+                        } else it
+                    },
+                )
+            },
+        ) { v ->
+            val coreCategoryId = categoryId?.let(::coreId)
+            val splitNow = v.listTransactionSplits(coreId(bookingId)).isNotEmpty()
+            if (splitNow) v.replaceSplitWithCategory(coreId(bookingId), coreCategoryId)
+            else v.setTransactionCategory(coreId(bookingId), coreCategoryId)
+        }
+    }
 
     fun setCategoryBudget(categoryId: String, budgetCents: Long?) {
         writeThrough(
