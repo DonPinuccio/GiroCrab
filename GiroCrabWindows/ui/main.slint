@@ -3029,6 +3029,7 @@ export component MainWindow inherits Window {
             close() => {
                 SettingsImportState.open = false;
                 SettingsImportState.db-info-named = "";
+                SettingsImportState.db-progress-named = "";
                 root.refocus();
             }
         }
