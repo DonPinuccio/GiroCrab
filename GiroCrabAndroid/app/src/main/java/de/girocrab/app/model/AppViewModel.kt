@@ -1222,6 +1222,21 @@ class AppViewModel(
         lastWrite = viewModelScope.launch { runWrite(what, vault, write) }
     }
 
+    /** Wie [queueWrite], aber mit einem gezielten Reload nach einem erfolgreichen Schreibzugriff. */
+    private fun queueWriteWithAfter(
+        what: String,
+        write: (OwnVault) -> Unit,
+        after: () -> Unit,
+    ) {
+        val vault = ownVault ?: return
+        lastWrite = viewModelScope.launch {
+            val outcome = runWrite(what, vault, write)
+            // Der Kern kann geschrieben haben, während das Snapshot-Lesen scheitert: die
+            // Serienliste hat ihren eigenen Lesepfad und darf dann trotzdem neu geladen werden.
+            if (outcome == WriteOutcome.Written || outcome == WriteOutcome.WrittenStaleSnapshot) after()
+        }
+    }
+
     /**
      * Runs [write] on the IO thread and replaces the snapshot with what the core reports
      * afterwards. The handle is pinned for the duration: if another vault was adopted meanwhile
@@ -1746,6 +1761,40 @@ class AppViewModel(
             local = { it.copy(tags = it.tags + Tag("t_${System.nanoTime()}", name.trim(), colorHex)) },
         ) { v -> v.createTag(name.trim(), VaultSnapshotMapper.hex(colorHex)) }
     }
+
+    /** #3443/#1431 4.6: umbenennen geht über den Kern, nicht nur über den Speicherabzug. */
+    fun renameTag(tagId: String, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        writeThrough(
+            "Tag umbenennen",
+            local = { d -> d.copy(tags = d.tags.map { if (it.id == tagId) it.copy(name = clean) else it }) },
+        ) { v -> v.renameTag(coreId(tagId), clean) }
+    }
+
+    /** Der Quelltag verschwindet; Buchungen und Regeln tragen danach nur noch den Zieltag. */
+    fun mergeTagInto(sourceId: String, targetId: String) {
+        if (sourceId == targetId) return
+        writeThrough(
+            "Tags zusammenführen",
+            local = { d ->
+                d.copy(
+                    tags = d.tags.filterNot { it.id == sourceId },
+                    bookings = d.bookings.map { b ->
+                        if (sourceId in b.tagIds) b.copy(tagIds = (b.tagIds - sourceId + targetId).toSet()) else b
+                    },
+                    rules = d.rules.map { r ->
+                        if (sourceId in r.tagIds) r.copy(tagIds = (r.tagIds - sourceId + targetId).toSet()) else r
+                    },
+                )
+            },
+        ) { v -> v.mergeTagInto(coreId(sourceId), coreId(targetId)) }
+    }
+
+    fun setTagColor(tagId: String, colorHex: Long) = writeThrough(
+        "Tag-Farbe speichern",
+        local = { d -> d.copy(tags = d.tags.map { if (it.id == tagId) it.copy(colorHex = colorHex) else it }) },
+    ) { v -> v.setTagColor(coreId(tagId), VaultSnapshotMapper.hex(colorHex)) }
 
     fun deleteTag(tagId: String) = writeThrough(
         "Tag löschen",
@@ -3299,6 +3348,20 @@ class AppViewModel(
         lastSync = null
         closeSync()
     }
+
+    /**
+     * 4.5: die Serienliste liegt nicht im Snapshot, sondern kommt aus `list_recurring`. Nach dem
+     * Schreiben deshalb gezielt neu lesen (unter demselben Mutex wie der Schreibzugriff).
+     */
+    private fun recurringWrite(what: String, write: (OwnVault) -> Unit) {
+        queueWriteWithAfter(what, write, after = { loadRecurring() })
+    }
+
+    fun ignoreRecurring(seriesKey: String) =
+        recurringWrite("Wiederkehrende Zahlung ignorieren") { it.ignoreRecurring(seriesKey) }
+
+    fun resetRecurring(seriesKey: String) =
+        recurringWrite("Automatische Erkennung wiederherstellen") { it.resetRecurring(seriesKey) }
 
     /** Liest die wiederkehrenden Zahlungen des Kerns (Geplant / Abos & Verträge). */
     fun loadRecurring() {
