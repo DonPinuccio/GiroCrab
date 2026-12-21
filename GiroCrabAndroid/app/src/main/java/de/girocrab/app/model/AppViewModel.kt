@@ -24,6 +24,7 @@ import de.girocrab.app.security.SyncRun
 import de.girocrab.app.security.SyncStep
 import de.girocrab.app.security.SyncSummary
 import de.girocrab.app.ui.screens.SepaTransferDraft
+import de.girocrab.app.ui.screens.isValidIban
 import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
@@ -1322,6 +1323,7 @@ class AppViewModel(
     private fun writeThrough(
         what: String,
         local: (VaultSnapshot) -> VaultSnapshot,
+        reloadOnFailedWrite: Boolean = false,
         write: (OwnVault) -> Unit,
     ) {
         val vault = ownVault
@@ -1329,13 +1331,19 @@ class AppViewModel(
             editData(local)
             return
         }
-        queueWrite(what, write)
+        queueWrite(what, reloadOnFailedWrite = reloadOnFailedWrite, write = write)
     }
 
     /** Queues one core write plus its reload; the next one waits for it. */
-    private fun queueWrite(what: String, write: (OwnVault) -> Unit) {
+    private fun queueWrite(
+        what: String,
+        reloadOnFailedWrite: Boolean = false,
+        write: (OwnVault) -> Unit,
+    ) {
         val vault = ownVault ?: return
-        lastWrite = viewModelScope.launch { runWrite(what, vault, write) }
+        lastWrite = viewModelScope.launch {
+            runWrite(what, vault, reloadOnFailedWrite = reloadOnFailedWrite, write = write)
+        }
     }
 
     /** Wie [queueWrite], aber mit einem gezielten Reload nach einem erfolgreichen Schreibzugriff. */
@@ -1346,7 +1354,7 @@ class AppViewModel(
     ) {
         val vault = ownVault ?: return
         lastWrite = viewModelScope.launch {
-            val outcome = runWrite(what, vault, write)
+            val outcome = runWrite(what, vault, write = write)
             // Der Kern kann geschrieben haben, während das Snapshot-Lesen scheitert: die
             // Serienliste hat ihren eigenen Lesepfad und darf dann trotzdem neu geladen werden.
             if (outcome == WriteOutcome.Written || outcome == WriteOutcome.WrittenStaleSnapshot) after()
@@ -1359,7 +1367,12 @@ class AppViewModel(
      * (import after an unlock) or the app locked, the result belongs to nobody and is dropped —
      * the same `pinVault`/`isCurrent` shape the Apple client uses.
      */
-    private suspend fun runWrite(what: String, vault: OwnVault, write: (OwnVault) -> Unit): WriteOutcome =
+    private suspend fun runWrite(
+        what: String,
+        vault: OwnVault,
+        reloadOnFailedWrite: Boolean = false,
+        write: (OwnVault) -> Unit,
+    ): WriteOutcome =
         writeLock.withLock {
             // Same rule as runBankWrite: the reload behind a write keeps an undismissed error
             // (#2862 review) — only a newer error or the close button removes it.
@@ -1401,7 +1414,28 @@ class AppViewModel(
                             _state.update { it.copy(error = staleText(what, e)) }
                             WriteOutcome.WrittenStaleSnapshot
                         } else {
-                            _state.update { it.copy(error = errorText(what, e)) }
+                            // Ein späterer Setter kann scheitern, nachdem ein früherer schon
+                            // geschrieben hat (#3584 review): beim Konto-Speichern den Kern
+                            // trotzdem neu lesen, aber die ursprüngliche Fehlermeldung behalten.
+                            // Für alle anderen Writes bleibt ein fehlgeschlagener Write ohne
+                            // Reload — sonst verschwindet der lokale Stand entgegen #1430.
+                            if (reloadOnFailedWrite) {
+                                val refreshed = withContext(Dispatchers.IO) {
+                                    runCatching { vault.snapshot() }.getOrNull()
+                                }
+                                if (refreshed != null && !cleared && ownVault === vault) {
+                                    ownSnapshot = refreshed
+                                    _state.update { st ->
+                                        if (st.vaultState == VaultState.Own) {
+                                            st.copy(data = refreshed, error = errorText(what, e))
+                                        } else st.copy(error = errorText(what, e))
+                                    }
+                                } else {
+                                    _state.update { it.copy(error = errorText(what, e)) }
+                                }
+                            } else {
+                                _state.update { it.copy(error = errorText(what, e)) }
+                            }
                             WriteOutcome.Failed
                         }
                     },
@@ -1483,6 +1517,47 @@ class AppViewModel(
         // (# CodeRabbit #3189 review).
         lastWrite?.let { w ->
             viewModelScope.launch { w.join(); reloadAnalytics(_state.value.analyticsMonths) }
+        }
+    }
+
+    /** 4.2 Konten pflegen: nur geänderte Stammdaten zum Kern schreiben, danach Snapshot neu lesen. */
+    fun saveAccountDetails(
+        account: Account,
+        name: String,
+        owner: String,
+        iban: String,
+        includeInTotal: Boolean,
+    ) {
+        val changes = accountDetailChanges(account, name, owner, iban, includeInTotal)
+        val ibanChange = changes.iban
+        // Vor allen Settern prüfen: ein ungültiger IBAN darf kein teilweise geschriebenes Konto
+        // hinterlassen (#3584 review). Der Kern bleibt die Instanz, die ablehnt.
+        if (ibanChange != null && ibanChange.isNotBlank() && !isValidIban(ibanChange)) {
+            _state.update { it.copy(error = "Die IBAN ist ungültig.") }
+            return
+        }
+        writeThrough(
+            "Kontodaten speichern",
+            local = { d ->
+                d.copy(
+                    accounts = d.accounts.map { a ->
+                        if (a.id != account.id) a else a.copy(
+                            name = changes.name ?: a.name,
+                            holder = changes.owner ?: a.holder,
+                            iban = (changes.iban ?: (a.iban ?: "")).ifBlank { null },
+                            includeInTotal = changes.includeInTotal ?: a.includeInTotal,
+                            effectiveInTotal = changes.includeInTotal ?: a.includeInTotal,
+                        )
+                    },
+                )
+            },
+            reloadOnFailedWrite = true,
+        ) { v ->
+            val id = coreId(account.id)
+            changes.name?.let { v.renameAccount(id, it) }
+            changes.owner?.let { v.setAccountOwner(id, it) }
+            changes.iban?.let { v.setAccountIban(id, it) }
+            changes.includeInTotal?.let { v.setAccountIncludeInTotal(id, it) }
         }
     }
 
@@ -3833,7 +3908,7 @@ class AppViewModel(
     fun netWorthCents(currency: String = _state.value.data.primaryCurrency()): Long {
         val d = _state.value.data
         val counted = d.accounts.filter {
-            !it.hidden && it.includeInTotal && it.currency.ifBlank { "EUR" } == currency
+            !it.hidden && it.effectiveInTotal && it.currency.ifBlank { "EUR" } == currency
         }
         val countedIds = counted.map { it.id }.toSet()
         // A tangible asset whose account is counted is already inside that account's balance; only
@@ -3844,7 +3919,7 @@ class AppViewModel(
         // A manual loan is an account whose balance already is the outstanding debt. Its record is
         // the progress behind that figure, so it counts only when that account is missing from the
         // snapshot (`allIds`, not `countedIds`): a loan account the user excluded — hidden,
-        // includeInTotal = false, another currency — keeps its debt out of the total too, instead of
+        // effectiveInTotal = false, another currency — keeps its debt out of the total too, instead of
         // sneaking it back in through the record. Same predicate as the Kredite bucket.
         val looseLoans = d.loans.filter { it.accountId !in allIds }
         return counted.sumOf { it.balanceCents } + looseAssets.sumOf { it.valueCents } -

@@ -201,7 +201,11 @@ object VaultSnapshotMapper {
         balanceCents = row.balanceCents,
         currency = row.currency,
         holder = row.owner,
-        includeInTotal = row.inTotal,
+        // Der eigene Schalter, nicht `inTotal`: das ist der wirksame Wert aus Gruppe/Archiv und
+        // würde den Schalter in der Kontobearbeitung falsch vorbelegen.
+        includeInTotal = row.includeInTotal,
+        effectiveInTotal = row.inTotal,
+        ibanEditable = row.ibanEditable,
         connector = row.connector?.let(::connector),
     )
 

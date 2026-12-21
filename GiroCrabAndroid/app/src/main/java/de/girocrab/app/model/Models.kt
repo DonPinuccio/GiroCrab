@@ -97,8 +97,12 @@ data class Account(
     val balanceCents: Long,
     val currency: String = "EUR",
     val hidden: Boolean = false,
-    /** The core's `inTotal`: false = the account is excluded from overall sums. */
+    /** Der eigene Schalter des Nutzers — fuer die Bearbeitung, nicht die wirksame Summenzugehoerigkeit. */
     val includeInTotal: Boolean = true,
+    /** Das wirksame `inTotal` aus Kern: eigener Schalter, Gruppe und Archiv. */
+    val effectiveInTotal: Boolean = true,
+    /** False = die IBAN kommt von der Bank und laesst sich nicht aendern (`iban_editable`). */
+    val ibanEditable: Boolean = true,
     /** Account holder (#587). */
     val holder: String = "",
     /** Connector of this account's connection (`CoreAccount.connector`); null for offline accounts. */
@@ -106,6 +110,33 @@ data class Account(
     /** Kern-Id des Bankzugangs; `null` bei Offline-/Demo-Konten. */
     val connectionId: Long? = null,
 )
+
+/** Nur geänderte, getrimmte Felder; `null` heißt „nicht schreiben“ (wie iOS `saveAccount`). */
+data class AccountDetailChanges(
+    val name: String? = null,
+    val owner: String? = null,
+    val iban: String? = null,
+    val includeInTotal: Boolean? = null,
+)
+
+fun accountDetailChanges(
+    account: Account,
+    name: String,
+    owner: String,
+    iban: String,
+    includeInTotal: Boolean,
+): AccountDetailChanges {
+    val newName = name.trim()
+    val newOwner = owner.trim()
+    val newIban = iban.trim()
+    return AccountDetailChanges(
+        name = newName.takeIf { it.isNotEmpty() && it != account.name.trim() },
+        owner = newOwner.takeIf { it != account.holder.trim() },
+        // Eine von der Bank gelieferte IBAN lässt der Kern nicht überschreiben (#3584 review).
+        iban = newIban.takeIf { account.ibanEditable && it != (account.iban ?: "").trim() },
+        includeInTotal = includeInTotal.takeIf { it != account.includeInTotal },
+    )
+}
 
 /** Eine Einstellung, wie der Kern sie führt (`SettingEntry`, `Vault::list_settings`). */
 data class VaultSetting(

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EventRepeat
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -142,9 +143,9 @@ data class WealthBreakdown(
 
 fun wealthBreakdown(s: AppUiState): WealthBreakdown {
     val d = s.data
-    // `includeInTotal` is the core's own flag: an account excluded there must not appear in any
-    // overall sum, however visible it is in the list.
-    val visible = d.accounts.filterNot { it.hidden || !it.includeInTotal }
+    // `effectiveInTotal` ist der wirksame Wert aus Gruppe/Archiv und eigenem Schalter.
+    // Der eigene Schalter bleibt in `includeInTotal` und wird nur im Bearbeitungs-Sheet benutzt.
+    val visible = d.accounts.filterNot { it.hidden || !it.effectiveInTotal }
     // No conversion anywhere in the vault: a total across currencies would have no unit.
     val currency = d.primaryCurrency()
     val counted = visible.filter { it.currency.ifBlank { "EUR" } == currency }
@@ -185,6 +186,7 @@ fun AccountsAndWealthScreen(
     onSelectGroup: (String) -> Unit = {},
     onSelectAccount: (String) -> Unit = {},
     onSync: (Account) -> Unit = {},
+    onEditAccount: (Account) -> Unit = {},
     onOpenWealth: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -237,6 +239,7 @@ fun AccountsAndWealthScreen(
                     onSelectGroup = { onSelectGroup(g.id) },
                     onSelectAccount = onSelectAccount,
                     onSync = onSync,
+                    onEditAccount = onEditAccount,
                 )
             }
         }
@@ -244,7 +247,7 @@ fun AccountsAndWealthScreen(
         val orphans = visibleAccounts.filter { a -> groups.none { it.id == a.groupId } }
         if (orphans.isNotEmpty()) {
             items(orphans, key = { "orphan-${it.id}" }) { a ->
-                AccountRow(a, null, badges, masked, { onSelectAccount(a.id) }, { onSync(a) })
+                AccountRow(a, null, badges, masked, { onSelectAccount(a.id) }, { onSync(a) }, { onEditAccount(a) })
             }
         }
     }
@@ -266,6 +269,7 @@ private fun AccountGroupSection(
     onSelectGroup: () -> Unit,
     onSelectAccount: (String) -> Unit,
     onSync: (Account) -> Unit,
+    onEditAccount: (Account) -> Unit,
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(1.dp)) {
@@ -286,7 +290,7 @@ private fun AccountGroupSection(
             AnimatedVisibility(open) {
                 Column {
                     accounts.forEach { a ->
-                        AccountRow(a, group, badges, masked, { onSelectAccount(a.id) }, { onSync(a) })
+                        AccountRow(a, group, badges, masked, { onSelectAccount(a.id) }, { onSync(a) }, { onEditAccount(a) })
                     }
                 }
             }
@@ -302,6 +306,7 @@ private fun AccountRow(
     masked: Boolean,
     onClick: () -> Unit,
     onSync: () -> Unit,
+    onEdit: () -> Unit,
 ) {
     val tint = Color(group?.colorHex ?: 0xFF607D8B)
     val unread = badges.unreadByAccount[account.id] ?: 0
@@ -344,6 +349,7 @@ private fun AccountRow(
         if (canSync) {
             IconButton(onClick = onSync) { Icon(Icons.Default.Sync, contentDescription = "Abrufen") }
         }
+        IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, contentDescription = "Konto bearbeiten") }
     }
 }
 
