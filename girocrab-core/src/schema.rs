@@ -147,6 +147,8 @@
 //! - 73: repair (#3575): a Vorabpauschale of Trade Republic stored as a dividend becomes the
 //!   tax line a fresh import writes (`security_transactions::repair_trade_republic_vorabpauschale`);
 //!   one without a charge goes. Stamped by `changed_ms`, so the merge carries it.
+//! - 74: `planned_transfers` keeps the bank's order id and what the bank allows for a scheduled
+//!   transfer it reported (HKCSB): `bank_order_id`, `can_change`, `can_delete`.
 //!
 //! Schema changes are a new step at the end of [`STEPS`]; never edit an
 //! existing step. After a bump, run
@@ -236,6 +238,7 @@ const STEPS: &[Step] = &[
     Step::Sql(crate::savings::SCHEMA), // 71: automatic interest for offline savings accounts (#1785)
     Step::Sql(crate::loans::match_rule::SCHEMA), // 72 (#3376)
     Step::Hook(crate::security_transactions::repair_trade_republic_vorabpauschale), // 73: repair (#3575)
+    Step::Hook(crate::planned::planned_bank_order),                                 // 74
 ];
 
 const CATEGORY_SIBLING_LOOKUP: &str = "
@@ -1662,7 +1665,7 @@ pub(crate) mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 73);
+        assert_eq!(SCHEMA_VERSION, 74);
     }
 
     /// A vault written by schema 55 with a pair from the switch to camt whose
