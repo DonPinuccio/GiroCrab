@@ -1258,7 +1258,8 @@ pub(crate) fn account_ref(kind: ConnectorKind, connection_id: i64) -> String {
 /// device keeps that device's id when the vault merge brings it here, and a sync here
 /// looking only for its own id would open a second account. Takes this device's own
 /// ref first, then the oldest account of the login with another device's ref, else the
-/// own ref for a new account. Card accounts (`<ref>-<card>`) are not the portal account.
+/// own ref for a new account. Card accounts (`<ref>-<card>`) are not the portal account;
+/// logins with several cards keep their own base (statements and keyed cards build on it).
 fn stored_account_ref(
     conn: &rusqlite::Connection,
     kind: ConnectorKind,
@@ -2448,7 +2449,7 @@ impl Vault {
                 cards.len(),
                 json_bodies.len()
             ));
-            let base_ref = stored_account_ref(&*self.db()?, kind, connection_id)?;
+            let base_ref = account_ref(kind, connection_id);
             let fetch = cards_fetch(&base_ref, &name, per_card, &cards, &stored, visa);
             let refs: Vec<String> = fetch
                 .accounts
