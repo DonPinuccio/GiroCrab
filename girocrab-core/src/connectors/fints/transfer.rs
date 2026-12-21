@@ -91,9 +91,21 @@ fn reason_text(reply: &BankReply) -> String {
 /// before the user approved anything. Errors here mean the bank refused the
 /// order before executing it, unless the reply also confirms the order
 /// segment (contradictory: unknown).
+#[cfg(test)]
 pub(super) fn classify_submit_reply(
     reply: &BankReply,
     instant: bool,
+    order_seg: u32,
+) -> OrderReply {
+    classify_submit_reply_for(reply, instant, false, order_seg)
+}
+
+/// `classify_submit_reply` with the kind of order: `debit` for a group of a
+/// direct-debit collection run.
+pub(super) fn classify_submit_reply_for(
+    reply: &BankReply,
+    instant: bool,
+    debit: bool,
     order_seg: u32,
 ) -> OrderReply {
     let errs = reply.errors();
@@ -107,12 +119,29 @@ pub(super) fn classify_submit_reply(
     if order_confirmed {
         return OrderReply::Unknown(reason_text(reply));
     }
-    if !instant || errs.iter().any(|e| is_auth_error(&e.0)) {
+    if errs.iter().any(|e| is_auth_error(&e.0)) {
+        return OrderReply::Rejected;
+    }
+    // An approval already under way (3955/3956) next to a message-level error:
+    // the bank may have taken the order, so its state is unknown. Not for a
+    // direct-debit group: a refusal stops the collection run, which keeps its
+    // files so the user can reconcile this group and resume the unsent ones;
+    // "unknown" would make the clients discard the whole run.
+    if !debit && (reply.has("3955") || reply.has("3956")) {
+        return OrderReply::Unknown(reason_text(reply));
+    }
+    if !instant {
         return OrderReply::Rejected;
     }
     // Dialog aborted: without SCA an instant order may already be executed.
     if reply.has("9800") {
         return OrderReply::Unknown(reason_text(reply));
+    }
+    // Only message-level codes (9010, 9050): the bank refused the message, not
+    // the instant order as such (Postbank: "TAN-Gerät nicht bekannt"). A regular
+    // transfer would fail the same way, so it is not offered.
+    if errs.iter().all(|e| is_generic_error(&e.0)) {
+        return OrderReply::Rejected;
     }
     OrderReply::InstantDeclined(reason_text(reply))
 }
@@ -968,7 +997,11 @@ impl FinTsConnector {
     /// are returned as errors.
     pub(super) fn reject_or_stop(&mut self, reply: &BankReply) -> CoreResult<Option<Phase>> {
         let instant = self.order.as_ref().is_some_and(|o| o.instant);
-        match classify_submit_reply(reply, instant, self.order_seg_no) {
+        let debit = self
+            .order
+            .as_ref()
+            .is_some_and(|o| o.debit_layout.is_some());
+        match classify_submit_reply_for(reply, instant, debit, self.order_seg_no) {
             OrderReply::Accepted => Ok(None),
             OrderReply::Rejected => {
                 self.rejected(reply)?;

@@ -1931,6 +1931,11 @@ fn submit_reply_declines_instant_only_when_order_was_refused() {
     };
     assert!(why.starts_with("9210 "), "{why}");
     assert!(!why.contains("9050"), "{why}");
+    // Only message-level codes: refused as a message, a regular transfer is not offered.
+    let r = reply(
+        b"HIRMG:2:2+9050::Teilweise fehlerhaft.'HIRMS:3:2:3+9010::TAN-Ger\xe4t nicht bekannt.'",
+    );
+    assert_eq!(classify_submit_reply(&r, true, 3), OrderReply::Rejected);
     // Same reply for a regular order -> plain error.
     assert_eq!(classify_submit_reply(&r, false, 3), OrderReply::Rejected);
     // Accepted, TAN required.
@@ -2519,6 +2524,26 @@ fn vop_report_is_parsed_not_searched() {
     assert_eq!(
         vop_result_code(reply(seg.as_bytes()).first("HIVPP").unwrap()),
         "RVNA"
+    );
+}
+
+#[test]
+fn submit_reply_with_pending_approval_is_unknown() {
+    // 9050 next to "please approve": the bank may have taken the order.
+    let r = reply(b"HIRMG:2:2+9050::Teilweise fehlerhaft.'HIRMS:3:2:5+3955::Auftrag empfangen - Bitte freigeben.'");
+    assert!(matches!(
+        classify_submit_reply(&r, true, 4),
+        OrderReply::Unknown(_)
+    ));
+    assert!(matches!(
+        classify_submit_reply(&r, false, 4),
+        OrderReply::Unknown(_)
+    ));
+    // A direct-debit group keeps the refusal: the collection run stops and
+    // keeps its files to resume the unsent groups.
+    assert_eq!(
+        classify_submit_reply_for(&r, false, true, 4),
+        OrderReply::Rejected
     );
 }
 
