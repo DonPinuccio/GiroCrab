@@ -29,6 +29,7 @@ import de.girocrab.app.ui.screens.BankAccess
 import de.girocrab.app.model.Booking
 import de.girocrab.app.ui.screens.AccountsAndWealthScreen
 import de.girocrab.app.ui.screens.AccountEditSheet
+import de.girocrab.app.ui.screens.AccountGroupsSheet
 import de.girocrab.app.ui.screens.AccountsBadges
 import de.girocrab.app.ui.screens.PortfolioAndAssetsScreen
 import de.girocrab.app.ui.screens.SyncInteractionHost
@@ -235,6 +236,7 @@ fun GiroCrabRoot(
     var detail by remember { mutableStateOf<Booking?>(null) }
     var showSyncLog by remember { mutableStateOf(false) }
     var editingAccount by remember { mutableStateOf<Account?>(null) }
+    var showGroups by remember { mutableStateOf(false) }
     // Saveable: a process kill in the background must not lose which dialog was open — the
     // user returns from a password safe into the same flow (#2886 report). The dialog CONTENT
     // state (steps, query) is kept by the holder below, not by the process.
@@ -504,6 +506,7 @@ fun GiroCrabRoot(
                                 vm.selectAll()
                                 navigateTo(MainTab.Portfolio)
                             },
+                            onOpenGroups = { showGroups = true },
                           )
                         }
                         MainTab.Analytics -> AnalyticsScreen(state, vm, onShowBookings = { navigateTo(MainTab.Bookings) })
@@ -614,6 +617,22 @@ fun GiroCrabRoot(
     if (!locked) {
         detail?.let { BookingDetailSheet(it, state, vm, onDismiss = { detail = null }) }
         if (showSyncLog) SyncLogSheet(state = state, vm = vm, onDismiss = { showSyncLog = false })
+        if (showGroups) {
+            AccountGroupsSheet(
+                state = state,
+                onDismiss = { showGroups = false },
+                onCreate = { name, parent -> vm.createUserGroup(name, parentUuid = parent) },
+                onRename = { group, name -> vm.renameUserGroup(group, name) },
+                onMerge = { from, into -> vm.mergeUserGroups(from, into) },
+                onSetParent = { group, parent -> vm.setUserGroupParent(group, parent) },
+                onUpdate = { group, name, symbol, total -> vm.updateUserGroup(group, name, symbol, total) },
+                onColor = { group, hex -> vm.setUserGroupColor(group, hex) },
+                onDelete = { group -> vm.deleteUserGroup(group) },
+                onMoveAccount = { accountId, groupUuid -> vm.moveAccountToGroup(accountId, groupUuid) },
+                onReorderAccounts = { groupUuid, ids -> vm.reorderAccountsInGroup(groupUuid, ids) },
+                onReorderGroups = { ids -> vm.reorderUserGroups(ids) },
+            )
+        }
         editingAccount?.let { acc ->
             accountEditStateHolder.SaveableStateProvider("account-edit") {
                 key(acc.id) {
