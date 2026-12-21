@@ -79,7 +79,8 @@ and `migrate` runs the missing ones in a single transaction.
 | 72 | `loan_match_rules`: search expression of a bank or offline loan account (rule syntax; a manual loan keeps its own in `loan_terms`), stamped by `updated_ms`; on merge the newer stamp wins per account, a folded twin hands its row to the bank account (#3376) |
 | 73 | repair (#3575): a Vorabpauschale of Trade Republic stored as a dividend (its value the charge plus the same charge as tax) becomes the tax line a fresh import writes, worth the charge; one without a charge is deleted. `changed_ms` is stamped, so the merge carries the repair |
 | 74 | scheduled transfers the bank reports (HKCSB): `planned_transfers.bank_order_id` (the bank's order id, `''` = not numbered yet), `can_change` and `can_delete`; a vault merge takes them over only where the row has no order id yet |
-| 75+ | future changes; the tables of securities depots are described in `docs/DEPOT_DATENMODELL.md` |
+| 75 | disables the untouched legacy "Saveback & Round up" starter rule (`enabled = 0`, keeping `updated_ms = 0` and `deleted_ms IS NULL` for sync safety; only when category name and `builtin_role` are still `"Saveback & Round up"`) and, once all schema steps finish, re-evaluates only bookings placed by that rule (`category_source = 'rule'`, non-archived accounts, preserving existing `category_ms` values without advancing them) (#3247). |
+| 76+ | future changes; the tables of securities depots are described in `docs/DEPOT_DATENMODELL.md` |
 
 **Changing the schema**
 
