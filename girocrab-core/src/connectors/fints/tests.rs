@@ -2332,6 +2332,196 @@ fn bank_notice_loses_html_tags_but_keeps_plain_angle_brackets() {
     );
 }
 
+/// Result code of a HIVPP whose only content is this status report.
+fn code_of(report: &str) -> String {
+    let seg = format!(
+        "HIVPP:5:1:3+@4@ABCD+++urn+@{}@{}++Hinweis'",
+        report.len(),
+        report
+    );
+    vop_result_code(reply(seg.as_bytes()).first("HIVPP").unwrap())
+}
+
+#[test]
+fn vop_report_statistics_and_legend_are_not_results() {
+    // Shape of Postbank's report (December 2026): the transaction matched, but
+    // the statistics list every status with its count and AddtlInf explains them.
+    let report = "<Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pain.002.001.10\"><CstmrPmtStsRpt>\
+<OrgnlGrpInfAndSts><NbOfTxsPerSts><DtldNbOfTxs>1</DtldNbOfTxs><DtldSts>RCVC</DtldSts></NbOfTxsPerSts>\
+<NbOfTxsPerSts><DtldNbOfTxs>0</DtldNbOfTxs><DtldSts>RVMC</DtldSts></NbOfTxsPerSts>\
+<NbOfTxsPerSts><DtldNbOfTxs>0</DtldNbOfTxs><DtldSts>RVNM</DtldSts></NbOfTxsPerSts>\
+<NbOfTxsPerSts><DtldNbOfTxs>0</DtldNbOfTxs><DtldSts>RVNA</DtldSts></NbOfTxsPerSts>\
+<StsRsnInf><AddtlInf>RVNM</AddtlInf><AddtlInf>Bei RVMC oder RVNA bitte pruefen</AddtlInf></StsRsnInf></OrgnlGrpInfAndSts>\
+<OrgnlPmtInfAndSts><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts></CstmrPmtStsRpt></Document>";
+    let read = report_statuses(report).unwrap();
+    assert_eq!(read.codes, vec!["RCVC".to_string()]);
+    assert!(read.certain);
+    let seg = format!(
+        "HIVPP:5:1:3+@4@ABCD+++urn+@{}@{}++Hinweis'",
+        report.len(),
+        report
+    );
+    let r = reply(seg.as_bytes());
+    assert_eq!(vop_result_code(r.first("HIVPP").unwrap()), "RCVC");
+    // A mismatch among several transactions still wins, also with a namespace prefix.
+    let read = report_statuses(
+        "<p:TxSts xmlns:p=\"urn:x\">RCVC</p:TxSts><p:TxSts xmlns:p=\"urn:x\"> RVNM </p:TxSts>",
+    )
+    .unwrap();
+    assert_eq!(read.codes, vec!["RCVC".to_string(), "RVNM".to_string()]);
+    assert!(read.certain);
+    // No transaction status: the group status counts.
+    let read = report_statuses("<GrpSts>RVMC</GrpSts><DtldSts>RVNM</DtldSts>").unwrap();
+    assert_eq!(read.codes, vec!["RVMC".to_string()]);
+    // A group status that contradicts a transaction status counts as well.
+    assert_eq!(code_of("<GrpSts>RVNM</GrpSts><TxSts>RCVC</TxSts>"), "RVNM");
+    // Forms a plain search would miss must not turn into a match.
+    assert_eq!(
+        code_of("<TxSts>RCVC</TxSts><TxSts><![CDATA[RVNM]]></TxSts>"),
+        "RVNM"
+    );
+    assert_eq!(
+        code_of("<TxSts>RCVC</TxSts><TxSts xmlns=\"urn:x\">RVNM</TxSts>"),
+        "RVNM"
+    );
+    assert_eq!(
+        code_of("<TxSts>RCVC</TxSts><p_1:TxSts>RVNM</p_1:TxSts>"),
+        "RVNM"
+    );
+    assert_eq!(code_of("<TxSts>RCVC</TxSts><TxSts >rvnm</TxSts >"), "RVNM");
+    // A character reference is read as what it stands for.
+    assert_eq!(
+        code_of("<TxSts>RCVC</TxSts><TxSts>RV&#78;M</TxSts>"),
+        "RVNM"
+    );
+    // Empty or unknown: not checked, never a match.
+    assert_eq!(code_of("<TxSts>RCVC</TxSts><TxSts></TxSts>"), "RVNA");
+    assert_eq!(code_of("<TxSts>RCVC</TxSts><TxSts/>"), "RVNA");
+    assert_eq!(code_of("<TxSts>NOT_RCVC</TxSts>"), "RVNA");
+    // A commented-out status is no status.
+    assert_eq!(
+        code_of("<GrpSts>RVNM</GrpSts><!-- <TxSts>RCVC</TxSts> -->"),
+        "RVNM"
+    );
+    assert_eq!(code_of("<TxSts>RCVC</TxSts>"), "RCVC");
+    // Nothing recognisable: a negative code anywhere counts, a match never.
+    let seg = "HIVPP:5:1:3+@4@ABCD++++@13@xx RVNM RCVC '";
+    assert_eq!(
+        vop_result_code(reply(seg.as_bytes()).first("HIVPP").unwrap()),
+        "RVNM"
+    );
+    let seg = "HIVPP:5:1:3+@4@ABCD++++@11@RCVC passt '";
+    assert_eq!(
+        vop_result_code(reply(seg.as_bytes()).first("HIVPP").unwrap()),
+        "RVNA"
+    );
+}
+
+#[test]
+fn vop_report_is_parsed_not_searched() {
+    // CDATA with "<!--" inside must not hide what follows.
+    assert_eq!(
+        code_of(
+            "<GrpSts>RCVC</GrpSts><AddtlInf><![CDATA[Hinweis <!--]]></AddtlInf><TxSts>RVNM</TxSts>"
+        ),
+        "RVNM"
+    );
+    // Truncated report: never a match.
+    assert_eq!(
+        code_of(
+            "<Document><CstmrPmtStsRpt><OrgnlPmtInfAndSts><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts><TxInfAndSts><TxSt"
+        ),
+        "RVNA"
+    );
+    // Character references are resolved: the group status really is RVNM.
+    assert_eq!(
+        code_of("<GrpSts>RV&#78;M</GrpSts><TxSts>RCVC</TxSts>"),
+        "RVNM"
+    );
+    // An empty or unknown group status is not a match.
+    assert_eq!(code_of("<GrpSts></GrpSts><TxSts>RCVC</TxSts>"), "RVNA");
+    assert_eq!(code_of("<GrpSts>XYZW</GrpSts><TxSts>RCVC</TxSts>"), "RVNA");
+    // Ordinary pain.002 vocabulary in the group status is no reason for doubt.
+    assert_eq!(code_of("<GrpSts>ACCP</GrpSts><TxSts>RCVC</TxSts>"), "RCVC");
+    // Free text, comments and zero-count statistics are not results.
+    assert_eq!(
+        code_of("<TxSts>RVNA</TxSts><AddtlInf>RCVC bedeutet Treffer</AddtlInf>"),
+        "RVNA"
+    );
+    assert_eq!(
+        code_of("<!-- <TxSts>RCVC</TxSts> --><GrpSts>PART</GrpSts>"),
+        "RVNA"
+    );
+    // Statistics that count a mismatch: it wins over a single matched transaction.
+    assert_eq!(
+        code_of(
+            "<OrgnlNbOfTxs>2</OrgnlNbOfTxs><NbOfTxsPerSts><DtldNbOfTxs>1</DtldNbOfTxs><DtldSts>RVNM</DtldSts></NbOfTxsPerSts><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts>"
+        ),
+        "RVNM"
+    );
+    // Fewer statuses than announced transactions: not certain.
+    assert_eq!(
+        code_of("<OrgnlNbOfTxs>2</OrgnlNbOfTxs><TxSts>RCVC</TxSts>"),
+        "RVNA"
+    );
+    // A counted status that is unknown or empty leaves a result open.
+    assert_eq!(
+        code_of(
+            "<TxSts>RCVC</TxSts><NbOfTxsPerSts><DtldNbOfTxs>1</DtldNbOfTxs><DtldSts>XYZW</DtldSts></NbOfTxsPerSts>"
+        ),
+        "RVNA"
+    );
+    assert_eq!(
+        code_of(
+            "<TxSts>RCVC</TxSts><NbOfTxsPerSts><DtldNbOfTxs>1</DtldNbOfTxs><DtldSts></DtldSts></NbOfTxsPerSts>"
+        ),
+        "RVNA"
+    );
+    // ... with count zero it says nothing.
+    assert_eq!(
+        code_of(
+            "<TxSts>RCVC</TxSts><NbOfTxsPerSts><DtldNbOfTxs>0</DtldNbOfTxs><DtldSts>XYZW</DtldSts></NbOfTxsPerSts>"
+        ),
+        "RCVC"
+    );
+    // Each payment block is compared with its own count: a surplus in one
+    // block does not hide a missing status in another.
+    assert_eq!(
+        code_of(
+            "<OrgnlPmtInfAndSts><OrgnlNbOfTxs>2</OrgnlNbOfTxs><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts>\
+<OrgnlPmtInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts>"
+        ),
+        "RVNA"
+    );
+    assert_eq!(
+        code_of(
+            "<OrgnlPmtInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts>\
+<OrgnlPmtInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs></OrgnlPmtInfAndSts>"
+        ),
+        "RVNA"
+    );
+    assert_eq!(
+        code_of(
+            "<OrgnlGrpInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs></OrgnlGrpInfAndSts><OrgnlPmtInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs><TxInfAndSts><TxSts>RCVC</TxSts></TxInfAndSts></OrgnlPmtInfAndSts>"
+        ),
+        "RCVC"
+    );
+    // Statistics with a neutral group status and no transaction status: aggregate
+    // evidence only, never a match.
+    assert_eq!(
+        code_of(
+            "<OrgnlGrpInfAndSts><OrgnlNbOfTxs>1</OrgnlNbOfTxs><GrpSts>ACCP</GrpSts><NbOfTxsPerSts><DtldNbOfTxs>1</DtldNbOfTxs><DtldSts>RCVC</DtldSts></NbOfTxsPerSts></OrgnlGrpInfAndSts>"
+        ),
+        "RVNA"
+    );
+    // EVPE counts only as an exact code.
+    let seg = "HIVPP:5:1:3+@4@ABCD+++++DE89370400440532013000::::NOT_RCVC'";
+    assert_eq!(
+        vop_result_code(reply(seg.as_bytes()).first("HIVPP").unwrap()),
+        "RVNA"
+    );
+}
+
 #[test]
 fn evaluates_vop_results() {
     // Close match: bank reports the holder's name and a notice.
@@ -2438,6 +2628,52 @@ fn a_missing_result_with_3945_or_3090_still_asks_the_user() {
     let check = c.evaluate_payee(&with_3090).unwrap();
     assert_eq!(check.result, PayeeMatch::NotPossible);
     assert_eq!(check.notice.as_deref(), Some("Bitte pruefen"));
+}
+
+#[test]
+fn a_match_with_3090_still_asks_the_user() {
+    // 3090 asks to check the result: the user sees it, also when the report
+    // states a match (here written with a character reference).
+    let report = "<TxSts>RC&#86;C</TxSts>";
+    let raw = format!(
+        "HIRMG:2:2+3060::Hinweise.'HIRMS:3:2:3+3090::Ergebnis Namensabgleich pruefen.'HIVPP:5:1:3+@8@VOPID123+++urn+@{}@{}++Bitte pruefen'",
+        report.len(),
+        report
+    );
+    let r = reply(raw.as_bytes());
+    let mut c = FinTsConnector::new("20041111");
+    order_for(&mut c);
+    let check = c.evaluate_payee(&r).unwrap();
+    assert_eq!(check.result, PayeeMatch::Match);
+    assert_eq!(check.notice.as_deref(), Some("Bitte pruefen"));
+}
+
+#[test]
+fn a_pending_result_keeps_polling_even_if_the_report_is_incomplete() {
+    // PDNG stated, one of two announced statuses missing: the result code is
+    // RVNA (never a match), but the bank is still working on it.
+    let report = "<OrgnlNbOfTxs>2</OrgnlNbOfTxs><TxSts>PDNG</TxSts>";
+    let raw = format!(
+        "HIVPP:5:1:3+@8@VOPID123++@4@POLL+urn+@{}@{}'",
+        report.len(),
+        report
+    );
+    let r = reply(raw.as_bytes());
+    let h = r.first("HIVPP").unwrap();
+    assert_eq!(vop_result_code(h), "RVNA");
+    assert!(vop_pending(h));
+    // A negative result ends the wait.
+    let report = "<TxSts>PDNG</TxSts><TxSts>RVNM</TxSts>";
+    let raw = format!(
+        "HIVPP:5:1:3+@8@VOPID123++@4@POLL+urn+@{}@{}'",
+        report.len(),
+        report
+    );
+    let r = reply(raw.as_bytes());
+    assert!(!vop_pending(r.first("HIVPP").unwrap()));
+    // No PDNG: nothing to wait for.
+    let r = reply(b"HIVPP:5:1:3+@8@VOPID123+++++DE89370400440532013000::::RCVC'");
+    assert!(!vop_pending(r.first("HIVPP").unwrap()));
 }
 
 #[test]
