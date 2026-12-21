@@ -376,6 +376,12 @@ fun GiroCrabRoot(
         snackbarHostState.showSnackbar(message, withDismissAction = true, duration = SnackbarDuration.Indefinite)
         vm.clearError()
     }
+    LaunchedEffect(state.notice, locked) {
+        if (locked) return@LaunchedEffect
+        val message = state.notice ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message, withDismissAction = true)
+        vm.clearNotice()
+    }
 
     // While locked the lock overlay must not end up below a window-based dialog: the whole
     // scaffold leaves the composition and the saved state restores it on unlock.
@@ -601,6 +607,7 @@ fun GiroCrabRoot(
                         privacyMode = state.privacyMode,
                         onDismiss = { editingAccount = null },
                         onSave = { draft -> vm.saveAccountAll(acc, draft) },
+                        onCorrect = { cents -> vm.correctOfflineBalance(acc, cents) },
                     )
                 }
             }
