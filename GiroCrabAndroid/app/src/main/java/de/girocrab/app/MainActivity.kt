@@ -39,6 +39,7 @@ import de.girocrab.app.ui.screens.AddBankDialog
 import de.girocrab.app.ui.screens.connector
 import de.girocrab.app.ui.screens.AnalyticsScreen
 import de.girocrab.app.ui.screens.BookingDetailSheet
+import de.girocrab.app.ui.screens.FileImportSheet
 import de.girocrab.app.ui.screens.ManualBookingRequest
 import de.girocrab.app.ui.screens.ManualBookingSheet
 import de.girocrab.app.ui.screens.ImportPasswordDialog
@@ -163,6 +164,19 @@ class MainActivity : FragmentActivity() {
                             launchBackupPicker { restoreLauncher.launch(arrayOf("*/*")) }
                         }
                     },
+                    onImportFile = {
+                        launchFileImportPicker {
+                            fileImportLauncher.launch(
+                                arrayOf(
+                                    "text/*",
+                                    "application/xml",
+                                    "text/csv",
+                                    "text/comma-separated-values",
+                                    "*/*",
+                                ),
+                            )
+                        }
+                    },
                     backupBusy = backup.busy,
                 )
                 GiroCrabIntro(skip = intent?.getBooleanExtra("skip_intro", false) == true)
@@ -196,11 +210,23 @@ class MainActivity : FragmentActivity() {
         vm.stageBackupRestore(uri, applicationContext)
     }
 
+    private val fileImportLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        vm.stageFileImport(uri, applicationContext)
+    }
+
     private fun launchBackupPicker(launch: () -> Unit) {
         try {
             launch()
         } catch (_: ActivityNotFoundException) {
             vm.backupPickerUnavailable()
+        }
+    }
+
+    private fun launchFileImportPicker(launch: () -> Unit) {
+        try {
+            launch()
+        } catch (_: ActivityNotFoundException) {
+            vm.fileImportPickerUnavailable()
         }
     }
 
@@ -239,10 +265,12 @@ fun GiroCrabRoot(
     onLanguage: (String) -> Unit = {},
     onExportBackup: (String) -> Unit = {},
     onRestoreBackup: () -> Unit = {},
+    onImportFile: () -> Unit = {},
     backupBusy: Boolean = false,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val visible by vm.visibleBookings.collectAsStateWithLifecycle()
+    val fileImport by vm.fileImport.collectAsStateWithLifecycle()
     var detail by remember { mutableStateOf<Booking?>(null) }
     // 4.8a: Händler-Historie der offenen Buchung kommt aus dem Kern; beim Schließen die Karte leeren.
     // `analyticsEpoch` steigt bei Tresorübernahme und nach jedem Bank-Schreibzugriff: eine automatisch
@@ -264,6 +292,7 @@ fun GiroCrabRoot(
     val scaffoldStateHolder = rememberSaveableStateHolder()
     val accountEditStateHolder = rememberSaveableStateHolder()
     val manualBookingStateHolder = rememberSaveableStateHolder()
+    val fileImportStateHolder = rememberSaveableStateHolder()
     var tab by rememberSaveable { mutableStateOf(MainTab.Bookings) }
     var tabHistory by rememberSaveable(
         stateSaver = listSaver(
@@ -535,6 +564,7 @@ fun GiroCrabRoot(
                                 navigateTo(MainTab.Portfolio)
                             },
                             onOpenGroups = { showGroups = true },
+                            onImportFile = onImportFile,
                           )
                         }
                         MainTab.Analytics -> AnalyticsScreen(state, vm, onShowBookings = { navigateTo(MainTab.Bookings) })
@@ -581,6 +611,7 @@ fun GiroCrabRoot(
                             onCommitFintsProductId = vm::commitFintsProductId,
                             onExportBackup = onExportBackup,
                             onRestoreBackup = onRestoreBackup,
+                            onImportFile = onImportFile,
                             onStartQuietSync = vm::startQuietSyncAll,
                             onOpenSyncLog = { showSyncLog = true },
                             onSaveSetting = vm::setVaultSetting,
@@ -676,6 +707,20 @@ fun GiroCrabRoot(
             }
         }
         if (showSyncLog) SyncLogSheet(state = state, vm = vm, onDismiss = { showSyncLog = false })
+        if (fileImport.open) {
+            fileImportStateHolder.SaveableStateProvider("file-import") {
+                FileImportSheet(
+                    importState = fileImport,
+                    accounts = state.data.accounts,
+                    privacyMode = state.privacyMode,
+                    onSelectTarget = vm::selectFileImportTarget,
+                    onConfirmImport = { preserveCategories, preserveNotes ->
+                        vm.runFileImport(preserveCategories, preserveNotes)
+                    },
+                    onDismiss = vm::dismissFileImport,
+                )
+            }
+        }
         if (showGroups) {
             AccountGroupsSheet(
                 state = state,
