@@ -3,7 +3,7 @@
 //! Prints only dates, fixed protocol codes, counts and segment positions to stderr:
 //! no names, IBANs, purposes, references or amounts.
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     std::env::var("GIROCRAB_DIAG_VORGEMERKT").as_deref() == Ok("1")
 }
 
@@ -48,6 +48,58 @@ pub(super) fn request(label: &str, version: u32, format: &str, from: &str, to: &
             mask(label)
         );
     }
+}
+
+/// End date (YYYYMMDD) of the second request: 30 days from `today` (YYYY-MM-DD).
+pub(super) fn future_end(today: &str) -> Option<String> {
+    let today = jiff::civil::Date::strptime("%Y-%m-%d", today).ok()?;
+    let end = crate::dates::add_days(today, 30)?;
+    Some(crate::dates::iso(end).replace('-', ""))
+}
+
+pub(super) fn second_request(label: &str) {
+    if enabled() {
+        eprintln!(
+            "GiroCrab Diagnose: Konto {}: zweite Anfrage mit Bis-Datum in der Zukunft (nur gezählt, nicht gespeichert)",
+            mask(label)
+        );
+    }
+}
+
+/// Numeric reply codes only, never the bank's texts.
+fn code_list<'a>(codes: impl Iterator<Item = &'a str>) -> String {
+    codes
+        .filter(|c| c.len() == 4 && c.bytes().all(|b| b.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn codes<'a>(label: &str, codes: impl Iterator<Item = &'a str>) {
+    if enabled() {
+        eprintln!(
+            "GiroCrab Diagnose: Konto {}: Rückmeldecodes [{}]",
+            mask(label),
+            code_list(codes)
+        );
+    }
+}
+
+pub(super) fn refused(label: &str, error: &crate::error::CoreError) {
+    if !enabled() {
+        return;
+    }
+    let reason = match error {
+        crate::error::CoreError::Bank { code, .. } => {
+            format!("Code [{}]", code_list(std::iter::once(code.as_str())))
+        }
+        crate::error::CoreError::Network { .. } => "Netzwerkfehler".into(),
+        crate::error::CoreError::SessionClosed => "abgebrochen".into(),
+        _ => "anderer Fehler".into(),
+    };
+    eprintln!(
+        "GiroCrab Diagnose: Konto {}: zweite Anfrage ohne Ergebnis, {reason}",
+        mask(label)
+    );
 }
 
 pub(super) fn reply_segment(label: &str, elements: &[Vec<super::syntax::Value>]) {
@@ -116,6 +168,18 @@ mod tests {
         assert_eq!(super::code(" pdng ", &["PDNG"]), "PDNG");
         assert_eq!(super::code("Max Mustermann", &["PDNG"]), "anderer Wert");
         assert_eq!(super::code("", &["PDNG"]), "leer");
+    }
+
+    #[test]
+    fn second_request_ends_thirty_days_from_today() {
+        assert_eq!(super::future_end("2026-12-22").as_deref(), Some("20270121"));
+        assert_eq!(super::future_end("kein Datum"), None);
+    }
+
+    #[test]
+    fn only_numeric_reply_codes_are_listed() {
+        let codes = ["0020", "Max Mustermann", "3040", "DE00"];
+        assert_eq!(super::code_list(codes.into_iter()), "0020, 3040");
     }
 
     #[test]
