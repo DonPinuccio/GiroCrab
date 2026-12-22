@@ -86,6 +86,8 @@ wird nur ein einzeln gewähltes Dokument.
 Knopf „Alle exportieren …“. Ist ein Konto gewählt, legt der Export einen Ordner mit dem Kontonamen im gewählten Ordner
 an, sonst liegen die Jahresordner direkt darin. Eine leere Liste exportiert nichts (der Knopf ist dann ausgeschaltet;
 eine leere ID-Liste hieße im Core „alle“).
+Verlinkte Belege überspringt der Export: Es gibt keine Datei, die er schreiben könnte. Die gemeldete Anzahl zählt nur
+die geschriebenen Dateien.
 
 ## Mobile Ansicht (iPhone, kompakte Breite)
 

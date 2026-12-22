@@ -317,7 +317,9 @@ struct DocumentLinkSheet: View {
                         #if os(iOS)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                         #endif
+                        .sensitive()
                     TextField("Titel (optional)", text: $title)
+                        .sensitive()
                 } footer: {
                     Text("GiroCrab speichert nur die Adresse und den Titel, nicht das Dokument, und ruft die Adresse nie selbst ab. Sie öffnet sich im Browser.")
                         .appFont(.caption).foregroundStyle(Theme.secondary).leadingFooter()
