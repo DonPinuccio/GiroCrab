@@ -20,6 +20,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.filled.Delete
@@ -133,7 +135,13 @@ enum class MainTab(val label: String, val icon: ImageVector) {
 
 /** FragmentActivity (not ComponentActivity) because BiometricPrompt requires it. */
 class MainActivity : FragmentActivity() {
-    private val vm: AppViewModel by viewModels()
+    private val vm: AppViewModel by viewModels {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                AppViewModel(hasLocalVault = VaultUnlocker.hasLocalVault(applicationContext.filesDir)) as T
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -856,10 +864,8 @@ fun GiroCrabRoot(
                 },
             )
         }
-        }
-        // Wie die anderen Dialoge: hinter dem Lockoverlay darf der Schlüssel nicht erreichbar
-        // sein (CodeRabbit #3465). Der pending key bleibt erhalten und erscheint nach dem Unlock.
-        if (!locked) {
+        // Schlüssel-Wiederherstellung gehört auf den Lock-Screen: bei lokalem Tresor startet
+        // die App im Locked-Zustand, sonst sieht man nach KeyInvalidated keinen Dialog.
         if (showRestoreKey) {
             RestoreKeyDialog(
                 onDismiss = { showRestoreKey = false },
@@ -882,6 +888,10 @@ fun GiroCrabRoot(
                 },
             )
         }
+        }
+        // Wie die anderen Dialoge: hinter dem Lockoverlay darf der Schlüssel nicht erreichbar
+        // sein (CodeRabbit #3465). Der pending key bleibt erhalten und erscheint nach dem Unlock.
+        if (!locked) {
             state.recoveryKey?.let { key ->
                 RecoveryKeyDialog(
                     key = key,
