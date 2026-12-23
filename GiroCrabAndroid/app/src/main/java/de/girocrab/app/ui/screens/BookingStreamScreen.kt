@@ -198,7 +198,6 @@ fun BookingStreamScreen(
     var docsOnly by rememberSaveable { mutableStateOf(false) }
     var analytics by rememberSaveable { mutableStateOf(false) }
     var compact by rememberSaveable { mutableStateOf(false) }
-    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val shown = bookings
         .filter { b ->
@@ -342,19 +341,22 @@ fun BookingStreamScreen(
                     booking = b,
                     category = data.categories.firstOrNull { it.id == b.categoryId },
                     suggestedCategory = suggestedCategory,
-                    tags = data.tags.filter { it.id in b.tagIds },
                     unchecked = !b.checked,
                     hasDocument = b.documentCount > 0,
                     masked = masked,
                     compact = compact,
-                    expanded = !selectionActive && expandedId == b.id,
                     selected = b.id in selectedIds,
                     selectionActive = selectionActive,
                     onToggleChecked = { onToggleChecked(b.id) },
                     onApplySuggestion = { catId -> onApplySuggestion(b.id, catId) },
                     onClick = {
-                        if (selectionActive) onToggleSelection(b.id)
-                        else expandedId = if (expandedId == b.id) null else b.id
+                        // Normal mode matches iOS (single tap opens detail sheet); in Android's
+                        // long-press multi-selection mode, single tap intentionally toggles
+                        // selection so users can pick multiple rows for SelectionSummaryBar.
+                        when (bookingRowTapAction(selectionActive)) {
+                            BookingRowTapAction.ToggleSelection -> onToggleSelection(b.id)
+                            BookingRowTapAction.OpenDetail -> onOpenBooking(b)
+                        }
                     },
                     onLongClick = { onToggleSelection(b.id) },
                     onOpen = { onOpenBooking(b) },
@@ -723,12 +725,10 @@ private fun BookingRow(
     booking: Booking,
     category: Category?,
     suggestedCategory: Category?,
-    tags: List<Tag>,
     unchecked: Boolean,
     hasDocument: Boolean,
     masked: Boolean,
     compact: Boolean,
-    expanded: Boolean,
     selected: Boolean,
     selectionActive: Boolean,
     onToggleChecked: () -> Unit,
@@ -818,7 +818,7 @@ private fun BookingRow(
                     )
                 }
                 if (hasDocument) Icon(Icons.Filled.AttachFile, "Dokument", Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (purposeLine.isNotBlank() && !expanded) {
+                if (purposeLine.isNotBlank()) {
                     Text(
                         if (masked) "••••••••••" else purposeLine,
                         style = MaterialTheme.typography.bodySmall,
@@ -827,36 +827,6 @@ private fun BookingRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                }
-            }
-            if (expanded) {
-                if (purposeLine.isNotBlank()) {
-                    Text(
-                        if (masked) "••••••••••" else purposeLine,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Column(Modifier.padding(top = 2.dp)) {
-                    Text(
-                        "Valuta ${booking.valueDate.format(dayFmt)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (booking.counterpartyIban.isNotBlank()) {
-                        Text(
-                            if (masked) "IBAN ••••" else "IBAN ${booking.counterpartyIban}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    TextButton(onClick = onOpen) { Text("Details öffnen") }
-                }
-                if (tags.isNotEmpty()) Row(
-                    Modifier.padding(top = 4.dp).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    tags.forEach { Pill("#${it.name}", color(it.colorHex)) }
                 }
             }
         }
@@ -947,13 +917,23 @@ private fun merchantInitials(name: String): String {
     return letters.uppercase()
 }
 
-@Composable
-private fun Pill(text: String, tint: Color) {
-    Text(
-        text,
-        fontSize = MaterialTheme.typography.labelSmall.fontSize,
-        maxLines = 1,
-        color = tint,
-        modifier = Modifier.clip(RoundedCornerShape(50)).background(tint.copy(alpha = 0.15f)).padding(horizontal = 8.dp, vertical = 2.dp),
-    )
+/**
+ * Action for a single tap on a booking row in [BookingStreamScreen].
+ *
+ * Outside selection mode (`selectionActive == false`), a single tap opens `BookingDetailSheet`,
+ * matching iOS `BookingListView.swift:selectRow()` (`model.showBookingSheet = true`).
+ *
+ * Intentional Android divergence when `selectionActive == true`: unlike iOS (which has no touch
+ * multi-selection mode and always replaces selection and opens the detail sheet), Android enters
+ * multi-selection via long-press (`SelectionSummaryBar`) because touch devices lack macOS
+ * ⌘/⇧-click modifiers. While selection mode is active, single tap toggles the tapped row in the
+ * selection instead of opening the detail sheet; "Fertig" or Back exits selection mode.
+ */
+internal enum class BookingRowTapAction {
+    OpenDetail,
+    ToggleSelection,
 }
+
+internal fun bookingRowTapAction(selectionActive: Boolean): BookingRowTapAction =
+    if (selectionActive) BookingRowTapAction.ToggleSelection
+    else BookingRowTapAction.OpenDetail
