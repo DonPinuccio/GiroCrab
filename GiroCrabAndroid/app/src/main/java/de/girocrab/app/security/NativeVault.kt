@@ -2,6 +2,8 @@ package de.girocrab.app.security
 
 import de.girocrab.app.model.BookingCategorySuggestion
 import de.girocrab.app.model.BookingsPaging
+import de.girocrab.app.model.DocumentFilter
+import de.girocrab.app.model.DocumentInfo
 import de.girocrab.app.model.CategorySuggestionBasis
 import de.girocrab.app.model.FlowTotals
 import de.girocrab.app.model.MerchantHistory
@@ -71,6 +73,8 @@ import uniffi.girocrab_core.SyncStep as CoreSyncStep
 import uniffi.girocrab_core.SyncSummary as CoreSyncSummary
 import uniffi.girocrab_core.MerchantHistory as CoreMerchantHistory
 import uniffi.girocrab_core.MerchantStats as CoreMerchantStats
+import uniffi.girocrab_core.DocumentInfo as CoreDocumentInfo
+import uniffi.girocrab_core.DocumentFilter as CoreDocumentFilter
 
 /**
  * Handle on an open vault of `girocrab-core`, reached through the UniFFI bindings.
@@ -233,6 +237,84 @@ interface OwnVault : AutoCloseable {
      * die Kern-Konto-Id (`i64`).
      */
     fun merchantHistory(merchantKey: String, accountId: Long): MerchantHistory = MerchantHistory()
+
+    // ---- Dokumente lesen (Block 4.1a) ----
+    //
+    // Lesen ist harmlos: ein Fake ohne Kern liefert leere Listen, 0 und leere Bytes. Die beiden
+    // Schreibpfade der Gelesen-Markierung werfen, weil ein stiller No-op den Zustand nur so
+    // aussehen ließe, als hätte der Kern geschrieben.
+
+    /** Dokumentliste (`Vault::list_all_documents`) mit dem Filter des Kerns. */
+    fun listAllDocuments(filter: DocumentFilter): List<DocumentInfo> = emptyList()
+
+    /** Die Datei eines gespeicherten Dokuments (`Vault::get_document_bytes`); Link-Belege haben keine. */
+    fun getDocumentBytes(docId: Long): ByteArray = ByteArray(0)
+
+    /** Markiert Dokumente gelesen/ungelesen (`Vault::mark_documents_seen`), liefert die Zahl der Änderungen. */
+    fun markDocumentsSeen(docIds: List<Long>, seen: Boolean): Int =
+        throw UnsupportedOperationException("markDocumentsSeen läuft hier nicht über den Kern")
+
+    /** Markiert alle ungelesenen Dokumente gelesen (`Vault::mark_all_documents_seen`). */
+    fun markAllDocumentsSeen(accountId: Long?): Int =
+        throw UnsupportedOperationException("markAllDocumentsSeen läuft hier nicht über den Kern")
+
+    /** Zahl der ungelesenen Dokumente für das Abzeichen (`Vault::unseen_document_count`). */
+    fun unseenDocumentCount(): Int = 0
+
+    /** Konten, die mindestens ein Dokument tragen (`Vault::document_account_ids`). */
+    fun documentAccountIds(): List<Long> = emptyList()
+
+    /** Konten, die der Verbindungsfilter zählt (`Vault::document_connection_account_ids`). */
+    fun documentConnectionAccountIds(connectionId: Long): List<Long> = emptyList()
+
+    // ---- Dokumente zuordnen und ablegen (Block 4.1b) ----
+    //
+    // Alles hier schreibt in den Tresor. Ein Fake ohne Kern wirft, statt einen stillen
+    // Erfolg vorzutäuschen — die Oberfläche zeigt sonst eine Änderung, die es nie gab.
+
+    /** Hängt einen Beleg an eine Buchung (`Vault::attach_document_to_booking`) und liefert die Id. */
+    fun attachDocumentToBooking(bookingId: Long, fileName: String, bytes: ByteArray): Long =
+        throw UnsupportedOperationException("attachDocumentToBooking läuft hier nicht über den Kern")
+
+    /**
+     * Legt ein Dokument ohne Buchung an einem Konto ab (`Vault::attach_document_to_account`)
+     * und liefert seine Id. [title] ist der angezeigte Titel, [docType] die Dokumentart.
+     */
+    fun attachDocumentToAccount(
+        accountId: Long,
+        title: String,
+        fileName: String,
+        bytes: ByteArray,
+        docType: String,
+    ): Long = throw UnsupportedOperationException(
+        "attachDocumentToAccount läuft hier nicht über den Kern",
+    )
+
+    /** Verknüpft ein Dokument mit einer Buchung oder hebt die Zuordnung auf (`Vault::link_document`). */
+    fun linkDocument(docId: Long, bookingId: Long?): Unit =
+        throw UnsupportedOperationException("linkDocument läuft hier nicht über den Kern")
+
+    /** Ordnet ein Dokument einem Konto zu; `null` = ohne Konto (`Vault::set_document_account`). */
+    fun setDocumentAccount(docId: Long, accountId: Long?): Unit =
+        throw UnsupportedOperationException("setDocumentAccount läuft hier nicht über den Kern")
+
+    /** Löscht ein gespeichertes Dokument (`Vault::delete_document`). */
+    fun deleteDocument(docId: Long): Unit =
+        throw UnsupportedOperationException("deleteDocument läuft hier nicht über den Kern")
+
+    /**
+     * Ordnet eine Datei automatisch einer Buchung zu, wahlweise nur innerhalb eines Kontos
+     * (`Vault::auto_match_document_for_account`). Liefert die kernbeschriebene Zusammenfassung
+     * oder `null`, wenn kein Umsatz passt — die Datei bleibt dann in „Belege & Postbox“.
+     */
+    fun autoMatchDocumentForAccount(
+        fileName: String,
+        bytes: ByteArray,
+        textHint: String?,
+        accountId: Long?,
+    ): String? = throw UnsupportedOperationException(
+        "autoMatchDocumentForAccount läuft hier nicht über den Kern",
+    )
 
     fun setMerchantRecognitionEnabled(enabled: Boolean): Unit {
         throw UnsupportedOperationException("setMerchantRecognitionEnabled läuft hier nicht über den Kern")
@@ -1502,6 +1584,124 @@ class NativeVaultOpener {
             )
             return MerchantHistory(all = tally(raw.all), account = tally(raw.account))
         }
+
+        override fun listAllDocuments(filter: DocumentFilter): List<DocumentInfo> {
+            val coreFilter = CoreDocumentFilter(
+                accountId = filter.accountId,
+                docType = filter.docType,
+                search = filter.search,
+                unlinkedOnly = filter.unlinkedOnly,
+                connectionId = filter.connectionId,
+            )
+            val raw = callWith("listAllDocuments", coreFilter) as? List<*>
+                ?: throw IllegalStateException("listAllDocuments did not return a list")
+            return raw.map { row ->
+                val doc = row as? CoreDocumentInfo
+                    ?: throw IllegalStateException("listAllDocuments returned a non-document")
+                DocumentInfo(
+                    id = doc.id,
+                    bookingId = doc.bookingId,
+                    accountId = doc.accountId,
+                    title = doc.title,
+                    docType = doc.docType,
+                    mimeType = doc.mimeType,
+                    fileName = doc.fileName,
+                    sizeBytes = doc.sizeBytes.toLong(),
+                    sourceUrl = doc.sourceUrl,
+                    linkUrl = doc.linkUrl,
+                    docDate = doc.docDate,
+                    createdAt = doc.createdAt,
+                    bookingLabel = doc.bookingLabel,
+                    accountName = doc.accountName,
+                    seen = doc.seen,
+                )
+            }
+        }
+
+        override fun getDocumentBytes(docId: Long): ByteArray =
+            callWith("getDocumentBytes", docId) as? ByteArray
+                ?: throw IllegalStateException("getDocumentBytes did not return bytes")
+
+        override fun markDocumentsSeen(docIds: List<Long>, seen: Boolean): Int =
+            count(callWith("markDocumentsSeen", docIds, seen), "markDocumentsSeen")
+
+        override fun markAllDocumentsSeen(accountId: Long?): Int =
+            count(callWith("markAllDocumentsSeen", accountId), "markAllDocumentsSeen")
+
+        override fun unseenDocumentCount(): Int =
+            count(callNoArgs("unseenDocumentCount"), "unseenDocumentCount")
+
+        override fun documentAccountIds(): List<Long> =
+            (callNoArgs("documentAccountIds") as? List<*>)
+                ?.map { raw ->
+                    (raw as? Number)?.toLong()
+                        ?: throw IllegalStateException("documentAccountIds returned a non-number")
+                }
+                ?: throw IllegalStateException("documentAccountIds did not return a list")
+
+        override fun documentConnectionAccountIds(connectionId: Long): List<Long> =
+            (callWith("documentConnectionAccountIds", connectionId) as? List<*>)
+                ?.map { raw ->
+                    (raw as? Number)?.toLong()
+                        ?: throw IllegalStateException(
+                            "documentConnectionAccountIds returned a non-number",
+                        )
+                }
+                ?: throw IllegalStateException("documentConnectionAccountIds did not return a list")
+
+        override fun attachDocumentToBooking(
+            bookingId: Long,
+            fileName: String,
+            bytes: ByteArray,
+        ): Long {
+            val raw = callWith("attachDocumentToBooking", bookingId, fileName, bytes)
+            return (raw as? Number)?.toLong()
+                ?: throw IllegalStateException("attachDocumentToBooking did not return an id")
+        }
+
+        override fun attachDocumentToAccount(
+            accountId: Long,
+            title: String,
+            fileName: String,
+            bytes: ByteArray,
+            docType: String,
+        ): Long {
+            val raw = callWith(
+                "attachDocumentToAccount",
+                accountId,
+                title,
+                fileName,
+                bytes,
+                docType,
+            )
+            return (raw as? Number)?.toLong()
+                ?: throw IllegalStateException("attachDocumentToAccount did not return an id")
+        }
+
+        override fun linkDocument(docId: Long, bookingId: Long?) {
+            callWith("linkDocument", docId, bookingId)
+        }
+
+        override fun setDocumentAccount(docId: Long, accountId: Long?) {
+            callWith("setDocumentAccount", docId, accountId)
+        }
+
+        override fun deleteDocument(docId: Long) {
+            callWith("deleteDocument", docId)
+        }
+
+        override fun autoMatchDocumentForAccount(
+            fileName: String,
+            bytes: ByteArray,
+            textHint: String?,
+            accountId: Long?,
+        ): String? = callWith(
+            "autoMatchDocumentForAccount",
+            fileName,
+            bytes,
+            textHint,
+            accountId,
+        ) as? String
 
         @Suppress("UNCHECKED_CAST")
         override fun listSettings(): List<CoreSettingEntry> =

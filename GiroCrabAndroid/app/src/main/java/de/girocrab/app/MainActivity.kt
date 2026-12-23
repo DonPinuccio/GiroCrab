@@ -40,19 +40,23 @@ import de.girocrab.app.ui.screens.connector
 import de.girocrab.app.ui.screens.AnalyticsScreen
 import de.girocrab.app.ui.screens.BookingDetailSheet
 import de.girocrab.app.ui.screens.FileImportSheet
+import de.girocrab.app.ui.screens.MAX_FILE_IMPORT_BYTES
 import de.girocrab.app.ui.screens.ManualBookingRequest
 import de.girocrab.app.ui.screens.ManualBookingSheet
 import de.girocrab.app.ui.screens.ImportPasswordDialog
 import de.girocrab.app.ui.screens.RestoreKeyDialog
 import de.girocrab.app.ui.screens.BookingStreamScreen
 import de.girocrab.app.ui.screens.CategoryManagerDialog
+import de.girocrab.app.ui.screens.DocumentsScreen
 import de.girocrab.app.ui.screens.PaymentsScreen
 import de.girocrab.app.ui.screens.RuleEditorDialog
 import de.girocrab.app.ui.screens.SettingsScreen
 import de.girocrab.app.ui.screens.SyncLogSheet
 import de.girocrab.app.ui.screens.TagManagerDialog
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.activity.viewModels
@@ -75,6 +79,8 @@ import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -270,6 +276,10 @@ fun GiroCrabRoot(
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val visible by vm.visibleBookings.collectAsStateWithLifecycle()
+    // Nach einem Prozessneustart ist dem ViewModel der Cache-Ordner unbekannt, bis die erste
+    // Vorschau öffnet; so räumt er Reste früherer Prozesse beim Start und Sperren ab.
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(Unit) { vm.attachCacheDir(appContext.cacheDir) }
     val fileImport by vm.fileImport.collectAsStateWithLifecycle()
     var detail by remember { mutableStateOf<Booking?>(null) }
     // 4.8a: Händler-Historie der offenen Buchung kommt aus dem Kern; beim Schließen die Karte leeren.
@@ -308,6 +318,8 @@ fun GiroCrabRoot(
     }
     // Aktiver Tab im „Mehr"-Screen; hier gehalten, damit ein Wechsel des Haupt-Tabs ihn bewahrt.
     var settingsTab by rememberSaveable { mutableStateOf(0) }
+    // 4.1a: „Belege & Postbox“ als Unterseite von „Mehr“.
+    var showDocuments by rememberSaveable { mutableStateOf(false) }
     var lockPreview by rememberSaveable { mutableStateOf(false) }
 
     val locked =
@@ -318,12 +330,21 @@ fun GiroCrabRoot(
         tab = popped.first
         tabHistory = popped.second
     }
+    // „Belege & Postbox“ ist eine Unterseite von „Mehr“: System-Back führt zurück zu den
+    // Einstellungen, statt die Activity zu schließen (gleiche Wirkung wie der „Zurück“-Knopf).
+    BackHandler(enabled = !locked && !lockPreview && tab == MainTab.More && showDocuments) {
+        showDocuments = false
+    }
     // The content stays composed under the lock overlay now, so FLAG_SECURE has to cover the
     // locked window as well — otherwise the recents thumbnail shows real bookings.
     LaunchedEffect(state.privacyMode, locked) { setSecure(state.privacyMode || locked) }
     // Die wiederkehrenden Zahlungen kommen aus dem Kern; erst beim Öffnen des Zahlungs-Tabs lesen.
     LaunchedEffect(tab, state.vaultState, state.recurringEpoch) {
         if (tab == MainTab.Payments && state.vaultState == VaultState.Own) vm.loadRecurring()
+    }
+    // 4.1a: Das Ungelesen-Abzeichen am Einstieg „Mehr“ kommt aus dem Kern, nur im eigenen Tresor.
+    LaunchedEffect(state.vaultState) {
+        if (state.vaultState == VaultState.Own) vm.loadDocumentBadge()
     }
 
     // The unlocker owns the Keystore cipher: without an authenticated prompt nothing is unwrapped.
@@ -403,6 +424,61 @@ fun GiroCrabRoot(
         }
     }
 
+    // 4.1b: SAF-Import für Dokumente. Die gewählte Datei wird wie beim Backup in `cacheDir`
+    // zwischengespeichert; das ViewModel liest die Bytes im IO-Thread und legt sie im Kern ab.
+    val documentImportGeneration = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val pickDocument = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val mine = documentImportGeneration.incrementAndGet()
+        scope.launch {
+            val target = runCatching { File.createTempFile("beleg-", ".import", context.cacheDir) }
+                .getOrElse {
+                    vm.setNotice("Im Zwischenspeicher ließ sich keine Datei anlegen.")
+                    return@launch
+                }
+            var handedOff = false
+            try {
+                val name = withContext(Dispatchers.IO) { documentName(context, uri) }
+                val copied = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            target.outputStream().use { output ->
+                                val buffer = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    // `runCatching` fängt CancellationException ab: ohne expliziten
+                                    // Abbruch läse eine Rotation die Datei bis zum Limit weiter,
+                                    // und das `finally` könnte die Zwischendatei nicht löschen.
+                                    if (!isActive) throw CancellationException()
+                                    val count = input.read(buffer)
+                                    if (!isActive) throw CancellationException()
+                                    if (count < 0) break
+                                    total += count
+                                    if (total > MAX_FILE_IMPORT_BYTES) {
+                                        throw IllegalArgumentException("Die Datei ist zu groß (maximal 25 MB).")
+                                    }
+                                    output.write(buffer, 0, count)
+                                }
+                            }
+                        } ?: error("no stream")
+                    }.onFailure { if (it is CancellationException) throw it }
+                }
+                // Another selection was made while this one copied: its result wins, this one goes.
+                if (mine != documentImportGeneration.get()) return@launch
+                if (copied.isSuccess) {
+                    handedOff = true
+                    vm.importDocument(name, target.path)
+                } else if (copied.exceptionOrNull() is IllegalArgumentException) {
+                    vm.setNotice("Die Datei ist zu groß (maximal 25 MB).")
+                } else {
+                    vm.setNotice("Die gewählte Datei ließ sich nicht lesen.")
+                }
+            } finally {
+                if (!handedOff) target.delete()
+            }
+        }
+    }
+
     if (state.loading && state.vaultState == VaultState.Locked) {
         Box(Modifier.fillMaxSize())
         return
@@ -465,8 +541,16 @@ fun GiroCrabRoot(
                 MainTab.entries.filter { it != MainTab.Portfolio }.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t || (t == MainTab.Accounts && tab == MainTab.Portfolio),
-                        onClick = { navigateTo(t) },
-                        icon = { Icon(t.icon, contentDescription = t.label) },
+                        onClick = { navigateTo(t); if (t != MainTab.More) showDocuments = false },
+                        icon = {
+                            if (t == MainTab.More && state.unseenDocuments > 0) {
+                                BadgedBox(
+                                    badge = { Badge { Text(state.unseenDocuments.toString()) } },
+                                ) { Icon(t.icon, contentDescription = t.label) }
+                            } else {
+                                Icon(t.icon, contentDescription = t.label)
+                            }
+                        },
                         label = { Text(t.label, fontSize = 11.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                     )
                 }
@@ -600,7 +684,24 @@ fun GiroCrabRoot(
                             onScope = { id -> if (id == null) vm.selectAll() else vm.selectAccount(id) },
                           )
                         }
-                        MainTab.More -> SettingsScreen(
+                        MainTab.More -> if (showDocuments) {
+                            DocumentsScreen(
+                                state = state,
+                                onLoad = vm::loadDocuments,
+                                onMarkSeen = vm::markDocumentsSeen,
+                                onMarkAllSeen = vm::markAllDocumentsSeen,
+                                onOpen = { vm.openDocument(context, it) },
+                                onBack = { showDocuments = false },
+                                onImport = {
+                                    runCatching { pickDocument.launch("*/*") }
+                                        .onFailure { vm.setNotice("Keine Dateiauswahl verfügbar.") }
+                                },
+                                onLinkDocuments = vm::linkDocuments,
+                                onUnlinkDocuments = vm::unlinkDocuments,
+                                onSetAccount = vm::setDocumentsAccount,
+                                onDeleteDocuments = vm::deleteDocuments,
+                            )
+                        } else SettingsScreen(
                             state = state,
                             settingsTab = settingsTab,
                             onSettingsTab = { settingsTab = it },
@@ -649,6 +750,7 @@ fun GiroCrabRoot(
                                 vm.selectAll()
                                 navigateTo(MainTab.Portfolio)
                             },
+                            onOpenDocuments = { showDocuments = true },
                         )
                     }
                 }
@@ -674,9 +776,12 @@ fun GiroCrabRoot(
     // ModalBottomSheet opens its own window, which would draw ABOVE the lock overlay — gate it
     // like the AlertDialogs; `detail` stays set, so the sheet returns right after the unlock.
     if (!locked) {
-        detail?.let {
+        detail?.let { shown ->
+            // Der Sheet-Eingang ist ein Schnappschuss; nach einer Korrektur liest der Kern neu.
+            // Anzeige und Entwürfe folgen deshalb dem aktuellen Stand aus state.data.
+            val current = state.data.bookings.firstOrNull { it.id == shown.id } ?: shown
             BookingDetailSheet(
-                it, state, vm,
+                current, state, vm,
                 onDismiss = { detail = null },
                 onEditManualBooking = { booking ->
                     manualBooking = ManualBookingRequest(booking.accountId, booking)
@@ -690,16 +795,21 @@ fun GiroCrabRoot(
                     ManualBookingSheet(
                         request = request,
                         state = state,
-                        onDismiss = { manualBooking = null },
+                        onDismiss = {
+                            manualBookingStateHolder.removeState("manual-booking")
+                            manualBooking = null
+                        },
                         onClearError = vm::clearError,
                         onSave = { accountId, bookingId, date, cents, counterparty, purpose, categoryId, note ->
                             vm.saveManualBooking(
                                 accountId, bookingId, date, cents, counterparty, purpose, categoryId, note,
                             )
+                            manualBookingStateHolder.removeState("manual-booking")
                             manualBooking = null
                         },
                         onDelete = { id ->
                             vm.deleteManualBooking(id)
+                            manualBookingStateHolder.removeState("manual-booking")
                             manualBooking = null
                         },
                     )
@@ -743,7 +853,10 @@ fun GiroCrabRoot(
                     AccountEditSheet(
                         account = acc,
                         privacyMode = state.privacyMode,
-                        onDismiss = { editingAccount = null },
+                        onDismiss = {
+                            accountEditStateHolder.removeState("account-edit")
+                            editingAccount = null
+                        },
                         onSave = { draft -> vm.saveAccountAll(acc, draft) },
                         onCorrect = { cents -> vm.correctOfflineBalance(acc, cents) },
                     )
@@ -1206,4 +1319,25 @@ private fun describe(result: UnlockResult): String? = when (result) {
     UnlockResult.SoftReleased -> null
     UnlockResult.Unavailable -> "Entsperren ist auf diesem Gerät nicht verfügbar."
     is UnlockResult.Refused -> result.message ?: "Entsperren abgebrochen."
+}
+
+/** Anzeigename einer SAF-Datei; ohne Spalte bleibt der letzte Pfadteil. */
+private fun documentName(context: android.content.Context, uri: android.net.Uri): String {
+    runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (index >= 0) {
+                    cursor.getString(index)?.takeIf { it.isNotBlank() }?.let { return it }
+                }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "beleg"
 }

@@ -246,8 +246,18 @@ fun formatIban(raw: String) = raw.filter { !it.isWhitespace() }.uppercase(Locale
  * decimal separator. A single kind is a thousands separator only when it repeats in groups of three,
  * or appears once with exactly three digits after 1–3 digits without a leading zero ("1.250").
  */
-fun parseCents(text: String): Long? {
-    val t = text.trim().removePrefix("+")
+fun parseCents(text: String): Long? = parseSignedCents(text)?.takeIf { it > 0 }
+
+/**
+ * Wie [parseCents], akzeptiert aber 0 und negative Beträge — Startsaldo und Saldokorrektur können
+ * beides sein. Leerzeichen werden wie dort getrimmt; ein leeres Feld bleibt `null`.
+ */
+fun parseBalanceCents(text: String): Long? = parseSignedCents(text)
+
+private fun parseSignedCents(text: String): Long? {
+    var t = text.trim()
+    val negative = t.startsWith('-')
+    if (t.startsWith('-') || t.startsWith('+')) t = t.substring(1)
     if (t.startsWith('+') || t.startsWith('-')) return null
     val lastDot = t.lastIndexOf('.')
     val lastComma = t.lastIndexOf(',')
@@ -274,8 +284,14 @@ fun parseCents(text: String): Long? {
         else -> t
     }
     val v = normalized.toBigDecimalOrNull() ?: return null
-    val c = v.movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP).toLong()
-    return c.takeIf { it > 0 }
+    val c = try {
+        val scaled = v.movePointRight(2).setScale(0, java.math.RoundingMode.HALF_UP)
+        if (negative) scaled.negate().longValueExact() else scaled.longValueExact()
+    } catch (e: ArithmeticException) {
+        // Mehr als ~19 Stellen oder außerhalb des Long-Bereichs: Eingabefehler, kein Absturz.
+        return null
+    }
+    return c
 }
 
 /** True if [s] has no [sep] or is "1–3 digits" followed by groups of exactly three digits. */
