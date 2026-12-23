@@ -337,6 +337,16 @@ fun GiroCrabRoot(
             tab = next
         }
     }
+    val popTab: () -> Boolean = {
+        val popped = TabBackStack.pop(tabHistory, tab)
+        if (popped != null) {
+            tab = popped.first
+            tabHistory = popped.second
+            true
+        } else {
+            false
+        }
+    }
     // Aktiver Tab im „Mehr"-Screen; hier gehalten, damit ein Wechsel des Haupt-Tabs ihn bewahrt.
     var settingsTab by rememberSaveable { mutableStateOf(0) }
     // 4.1a: „Belege & Postbox“ als Unterseite von „Mehr“.
@@ -347,9 +357,7 @@ fun GiroCrabRoot(
         (state.vaultState == VaultState.Locked && !state.loading) || state.backgroundLocked || lockPreview
     BackHandler(enabled = lockPreview) { lockPreview = false }
     BackHandler(enabled = !locked && TabBackStack.pop(tabHistory, tab) != null) {
-        val popped = TabBackStack.pop(tabHistory, tab) ?: return@BackHandler
-        tab = popped.first
-        tabHistory = popped.second
+        popTab()
     }
     // „Belege & Postbox“ ist eine Unterseite von „Mehr“: System-Back führt zurück zu den
     // Einstellungen, statt die Activity zu schließen (gleiche Wirkung wie der „Zurück“-Knopf).
@@ -654,6 +662,20 @@ fun GiroCrabRoot(
                             onToggleSelection = vm::toggleBookingSelection,
                             onClearSelection = vm::clearSelection,
                             onApplySuggestion = vm::setCategory,
+                            onClearScope = vm::selectAll,
+                            onBackToAccounts = {
+                                var hist = tabHistory
+                                var cur = tab
+                                var dest: MainTab? = null
+                                while (dest == null) {
+                                    val popped = TabBackStack.pop(hist, cur) ?: break
+                                    hist = popped.second
+                                    cur = popped.first
+                                    if (cur == MainTab.Accounts) dest = cur
+                                }
+                                tab = dest ?: MainTab.Accounts
+                                tabHistory = hist
+                            },
                         )
                         MainTab.Accounts -> Column(Modifier.fillMaxSize()) {
                           // Das Abruf-Ergebnis steht als eigene, benannte Karte oben — nicht
