@@ -41,6 +41,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -50,9 +51,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,6 +147,30 @@ fun splitBadgeText(booking: de.girocrab.app.model.Booking, masked: Boolean): Str
     }
 }
 
+/** Die Ziehgeste darf nur denselben Abruf wie der Kopfzeilen-Knopf auslösen. */
+fun pullToRefreshAllowed(
+    demoActive: Boolean,
+    fetchableInScope: Boolean,
+    syncBusy: Boolean,
+    saving: Boolean,
+): Boolean = !demoActive && fetchableInScope && !syncBusy && !saving
+
+/** Ein Konto ist abrufbar, wenn sein Connector nicht offline/nur importiert ist. */
+private fun fetchableAccount(a: Account): Boolean =
+    a.connector != null && a.connector != ConnectorKind.Manual && a.connector != ConnectorKind.Import
+
+/** Ob der gewählte Scope mindestens ein abrufbares Konto enthält (wie „Abrufen“ im Kopf). */
+fun scopeHasFetchableAccount(
+    scope: Scope,
+    accounts: List<Account>,
+    hasBankConnections: Boolean,
+): Boolean = when (scope) {
+    is Scope.OneAccount -> accounts.any { it.id == scope.accountId && fetchableAccount(it) }
+    is Scope.Group -> accounts.any { it.groupId == scope.groupId && fetchableAccount(it) }
+    Scope.All -> hasBankConnections
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookingStreamScreen(
     state: AppUiState,
@@ -183,10 +210,31 @@ fun BookingStreamScreen(
     val groups = remember(shown) { groupByMonth(shown) }
     val data = state.data
     val uncheckedVisible = shown.filter { !it.checked }
+    val fetchableInScope = scopeHasFetchableAccount(state.scope, data.accounts, state.bankConnections.isNotEmpty())
+    // onFetch dispatched async; latch synchronously so a second pull before state.syncBusy
+    // flips cannot start a duplicate fetch.
+    var refreshLatched by remember { mutableStateOf(false) }
+    LaunchedEffect(state.syncBusy, refreshLatched) { if (!state.syncBusy) refreshLatched = false }
 
     Column(modifier.fillMaxSize()) {
+    PullToRefreshBox(
+        isRefreshing = state.syncBusy || refreshLatched,
+        onRefresh = {
+            if (!refreshLatched && pullToRefreshAllowed(
+                    demoActive = state.demoActive,
+                    fetchableInScope = fetchableInScope,
+                    syncBusy = state.syncBusy,
+                    saving = state.saving,
+                )
+            ) {
+                refreshLatched = true
+                onFetch()
+            }
+        },
+        modifier = Modifier.fillMaxWidth().weight(1f),
+    ) {
     LazyColumn(
-        Modifier.fillMaxWidth().weight(1f),
+        Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         item {
@@ -259,11 +307,13 @@ fun BookingStreamScreen(
             )
         }
         item {
-            AnimatedVisibility(analytics) {
-                AnalyticsPanel(
-                    shown, data.categories, masked, state.flowTotals,
-                    loading = state.vaultState == VaultState.Own && state.flowTotalsLoading,
-                )
+            Column {
+                AnimatedVisibility(analytics) {
+                    AnalyticsPanel(
+                        shown, data.categories, masked, state.flowTotals,
+                        loading = state.vaultState == VaultState.Own && state.flowTotalsLoading,
+                    )
+                }
             }
         }
         if (groups.isEmpty()) {
@@ -307,6 +357,7 @@ fun BookingStreamScreen(
             }
         }
     }
+    }
     if (selectionActive) {
         SelectionSummaryBar(
             state = state,
@@ -345,13 +396,7 @@ fun BalanceHeaderCard(
     // abrufbares Konto im gewählten Scope. Das Konto entscheidet über seinen eigenen Connector:
     // eine Gruppe kann Konten verschiedener Banken und Offline-Konten mischen (dann ist der
     // Gruppen-Connector Manual, die Bankkonten darin sind aber sehr wohl abrufbar).
-    fun fetchable(a: Account): Boolean =
-        a.connector != null && a.connector != ConnectorKind.Manual && a.connector != ConnectorKind.Import
-    val fetchableInScope: Boolean = when (val s = state.scope) {
-        is Scope.OneAccount -> data.accounts.any { it.id == s.accountId && fetchable(it) }
-        is Scope.Group -> data.accounts.any { it.groupId == s.groupId && fetchable(it) }
-        else -> state.bankConnections.isNotEmpty()
-    }
+    val fetchableInScope = scopeHasFetchableAccount(state.scope, data.accounts, state.bankConnections.isNotEmpty())
     val canFetch = !state.demoActive && fetchableInScope
     val showLiquid = liquid && state.scope == Scope.All
     val shownCents = if (showLiquid) {
