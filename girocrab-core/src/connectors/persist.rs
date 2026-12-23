@@ -1,6 +1,7 @@
 //! Vault side of syncs and transfers: storing fetch results, starting
 //! sessions, statement automation and pending transfers.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1394,6 +1395,82 @@ fn match_days(t: &RemoteTransaction) -> impl Iterator<Item = &str> {
 use crate::importers::moneymoney_import::{
     TwinOutcome, adopt_import_or_original, merge_synced_twin_or_original,
 };
+use crate::sync_log::{SyncLogOutcome, SyncLogSource};
+
+/// An import into a connection whose outcome will be in the Abrufprotokoll. Only
+/// [`Vault::logged_import`] makes one, and an import that stores through it cannot
+/// forget its entry (#3740).
+pub(crate) struct ImportRun<'a> {
+    vault: &'a Vault,
+    pub(crate) connection_id: i64,
+    /// New bookings already committed; `None` = nothing stored yet.
+    stored: Cell<Option<u32>>,
+}
+
+impl ImportRun<'_> {
+    pub(crate) fn store(&self, kind: ConnectorKind, data: FetchResult) -> CoreResult<SyncSummary> {
+        self.store_portal(kind, data, false)
+    }
+
+    /// See [`store_fetch_with_portal_context`].
+    pub(crate) fn store_portal(
+        &self,
+        kind: ConnectorKind,
+        data: FetchResult,
+        unkeyed_capture: bool,
+    ) -> CoreResult<SyncSummary> {
+        let id = self.connection_id;
+        let summary = store_fetch_with_portal_context(self.vault, kind, id, data, unkeyed_capture)?;
+        let before = self.stored.get().unwrap_or(0);
+        self.stored
+            .set(Some(before + summary.transactions_imported));
+        Ok(summary)
+    }
+}
+
+impl Vault {
+    /// Runs an import the front end hands over in one call (a file, or what an embedded
+    /// browser read) and notes it in the Abrufprotokoll, success or not. The entry is
+    /// best effort: the log must not turn a finished import into an error. A sync
+    /// session is logged by the front end, which knows when it was cancelled.
+    pub(crate) fn logged_import(
+        &self,
+        connection_id: i64,
+        import: impl FnOnce(&ImportRun<'_>) -> CoreResult<SyncSummary>,
+    ) -> CoreResult<SyncSummary> {
+        let run = ImportRun {
+            vault: self,
+            connection_id,
+            stored: Cell::new(None),
+        };
+        let result = import(&run);
+        let (outcome, message, imported) = match &result {
+            Ok(s) if s.warnings.is_empty() => {
+                (SyncLogOutcome::Ok, String::new(), s.transactions_imported)
+            }
+            Ok(s) => (
+                SyncLogOutcome::Partial,
+                s.warnings.join(" / "),
+                s.transactions_imported,
+            ),
+            // a step after storing failed: the bookings are in the vault all the same
+            Err(e) => match run.stored.get() {
+                Some(imported) => (SyncLogOutcome::Partial, e.to_string(), imported),
+                None => (SyncLogOutcome::Error, e.to_string(), 0),
+            },
+        };
+        let _ = self.log_sync(
+            Some(connection_id),
+            SyncLogSource::Manual,
+            outcome,
+            message,
+            imported,
+        );
+        // Fold the import into the main file; best effort, it is committed.
+        let _ = self.checkpoint();
+        result
+    }
+}
 
 pub(crate) fn store_fetch(
     vault: &Vault,
@@ -2824,16 +2901,17 @@ pub(crate) fn store_fetch_with_portal_context(
                 .remove(&connection_id);
         }
         // The catch-up after switching retrieval on again is done once a sync brings no new document
-        // and left none out (a failed request, a limit).
+        // and left none out (a failed request, a limit). Best effort: the fetch is committed, and a
+        // catch-up that stays noted only runs again.
         if documents_stored == 0
             && !documents_incomplete
             && !data.single_account
-            && documents_fetch_on(&db, connection_id)?
+            && documents_fetch_on(&db, connection_id).unwrap_or(false)
         {
-            db.execute(
+            let _ = db.execute(
                 "DELETE FROM settings WHERE key = ?1",
                 [documents_catchup_key(connection_id)],
-            )?;
+            );
         }
         Ok(SyncSummary {
             accounts_updated,
