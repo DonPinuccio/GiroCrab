@@ -155,7 +155,28 @@ data class CoreFileImportResult(
     val balanceCents: Long,
 )
 
+/**
+ * A named vault in the app-private vault directory, as `vault_manager` reports it.
+ * Paths are plain strings: the core maps its `PathBuf` to a `VaultInfo.path` before crossing FFI.
+ */
+data class ManagedVault(val id: String, val name: String, val path: String)
+
 interface OwnVault : AutoCloseable {
+    /**
+     * Path of the vault file this handle was opened from. Used to keep the open vault from being
+     * deleted through the vault list; fakes without a file report `null`.
+     */
+    val openVaultPath: String? get() = null
+
+    /** Named vaults in this vault's directory (`list_vaults`). Throws when the core cannot list them. */
+    fun listVaults(): List<ManagedVault>
+
+    /** Creates a new named vault in this vault's directory (`create_vault`); the core validates the name. */
+    fun createVault(name: String): ManagedVault
+
+    /** Deletes a named vault in this vault's directory (`delete_vault`). */
+    fun deleteVault(id: String)
+
     /**
      * Kategorie für eine Splitbuchung setzen und die Teile in einem Schritt entfernen (#1662,
      * #3148): der Kern prüft die Kategorie und stellt Kreditverknüpfungen wieder her.
@@ -854,7 +875,7 @@ class NativeVaultOpener {
             }
         }
         val handle = invoke(resolved.openMethod, resolved.receiver, path, key) ?: return null
-        return Handle(handle)
+        return Handle(handle, path)
     }
 
     /** Path the app keeps its own vault at; `vaults/` is runtime data, never in the repository. */
@@ -905,7 +926,67 @@ class NativeVaultOpener {
     private fun findOpen(target: Class<*>): Method? =
         runCatching { target.getMethod("open", String::class.java, ByteArray::class.java) }.getOrNull()
 
-    private class Handle(private val vault: Any) : OwnVault {
+    private class Handle(private val vault: Any, private val vaultPath: String) : OwnVault {
+        override val openVaultPath: String get() = vaultPath
+
+        private val stateLock = Any()
+        @Volatile private var closed = false
+
+        /** Directory-based FFI calls must never run on a handle that was already closed. */
+        private inline fun <T> withOpenHandle(what: String, block: () -> T): T =
+            synchronized(stateLock) {
+                check(!closed) { "Tresor-Handle ist geschlossen ($what)." }
+                block()
+            }
+
+        private fun vaultDirectory(): String =
+            File(vaultPath).absoluteFile.parentFile?.path
+                ?: throw IllegalStateException("Tresorordner nicht bestimmbar: $vaultPath")
+
+        override fun listVaults(): List<ManagedVault> = withOpenHandle("listVaults") {
+            try {
+                uniffi.girocrab_core.listVaults(vaultDirectory()).map { info ->
+                    ManagedVault(id = info.id, name = info.name, path = info.path)
+                }
+            } catch (e: Throwable) {
+                throw IllegalStateException(
+                    "Tresore nicht lesbar (${e.javaClass.simpleName}: ${e.message})",
+                    e,
+                )
+            }
+        }
+
+        override fun createVault(name: String): ManagedVault = withOpenHandle("createVault") {
+            try {
+                val info = uniffi.girocrab_core.createVault(vaultDirectory(), name)
+                ManagedVault(id = info.id, name = info.name, path = info.path)
+            } catch (e: Throwable) {
+                throw IllegalStateException(
+                    "Tresor nicht angelegt (${e.javaClass.simpleName}: ${e.message})",
+                    e,
+                )
+            }
+        }
+
+        override fun deleteVault(id: String) = withOpenHandle("deleteVault") {
+            val dir = vaultDirectory()
+            val target = File(dir, "$id.girocrab")
+            val active = File(vaultPath)
+            // Fail closed: if either path cannot be resolved, treat it as the open vault and
+            // refuse the deletion instead of letting the core remove the active file.
+            if (runCatching { target.canonicalFile == active.canonicalFile }.getOrElse { true }) {
+                throw IllegalStateException("Der geöffnete Tresor kann nicht gelöscht werden.")
+            }
+            try {
+                uniffi.girocrab_core.deleteVault(dir, id)
+            } catch (e: Throwable) {
+                throw IllegalStateException(
+                    "Tresor nicht gelöscht (${e.javaClass.simpleName}: ${e.message})",
+                    e,
+                )
+            }
+        }
+
         override val accountCount: Int
             get() {
                 val raw = callNoArgs("accountCount") as? Number
@@ -1128,8 +1209,12 @@ class NativeVaultOpener {
          * otherwise a leaked handle looks exactly like a clean one.
          */
         override fun close() {
-            val close = runCatching { vault.javaClass.getMethod("close") }.getOrNull()
-            invoke(close ?: vault.javaClass.getMethod("destroy"), vault)
+            synchronized(stateLock) {
+                if (closed) return
+                closed = true
+                val close = runCatching { vault.javaClass.getMethod("close") }.getOrNull()
+                invoke(close ?: vault.javaClass.getMethod("destroy"), vault)
+            }
         }
 
         /** `Vault::checkpoint` — a busy checkpoint comes back as a `CoreError` and is rethrown. */
