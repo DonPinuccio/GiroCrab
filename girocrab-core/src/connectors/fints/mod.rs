@@ -81,7 +81,8 @@ use self::syntax::Segment;
 use super::history::ListedPeriod;
 use super::{
     BankConnector, BatchTransferJob, Challenge, ChallengeResponse, ConnectContext, DebitJob,
-    FetchResult, PayeeMatch, Phase, RemoteAccount, StandingOrderJob, TransferJob, TransferResult,
+    FetchResult, PayeeMatch, Phase, RemoteAccount, ScheduledTransferJob, StandingOrderJob,
+    TransferJob, TransferResult,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::i18n::{tr, trf};
@@ -507,6 +508,9 @@ pub struct FinTsConnector {
     /// lost connection means "result unknown", never "not executed".
     order_submitted: bool,
     result: TransferResult,
+    /// Order number the bank gave a changed scheduled transfer (HICSA), and the one it had.
+    new_order_id: Option<String>,
+    old_order_id: String,
     /// The order being sent.
     order: Option<PreparedOrder>,
     /// Segment number of the order in the last order message (the name check
@@ -602,6 +606,8 @@ impl FinTsConnector {
             stored: FinTsState::default(),
             order_submitted: false,
             result: TransferResult::default(),
+            new_order_id: None,
+            old_order_id: String::new(),
             order: None,
             order_seg_no: 3,
             vop_id: None,
@@ -1679,6 +1685,19 @@ impl BankConnector for FinTsConnector {
         r
     }
 
+    async fn send_scheduled_transfer(
+        &mut self,
+        ctx: &ConnectContext,
+        job: &ScheduledTransferJob,
+    ) -> CoreResult<Phase> {
+        self.begin_order();
+        let r = self.start_scheduled_order(ctx, job).await;
+        if r.is_err() {
+            self.transferring = false;
+        }
+        r
+    }
+
     async fn send_standing_order(
         &mut self,
         ctx: &ConnectContext,
@@ -1711,6 +1730,10 @@ impl BankConnector for FinTsConnector {
 
     fn order_submitted(&self) -> bool {
         self.order_submitted
+    }
+
+    fn new_order_id(&self) -> Option<String> {
+        self.new_order_id.clone()
     }
 }
 
