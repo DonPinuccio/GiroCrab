@@ -326,18 +326,30 @@ fun GiroCrabRoot(
     val fileImport by vm.fileImport.collectAsStateWithLifecycle()
     val vaultManagement by vm.vaults.collectAsStateWithLifecycle()
     var detail by remember { mutableStateOf<Booking?>(null) }
-    // 4.8a: Händler-Historie der offenen Buchung kommt aus dem Kern; beim Schließen die Karte leeren.
-    // Der aktuelle Snapshot statt der beim Klick gelesenen Buchung: eine Textkorrektur kann den
-    // `merchantKey` ändern, ohne dass `analyticsEpoch` steigt. Der Effekt lädt dann mit dem neuen
-    // Schlüssel neu, statt die Historie bis zum nächsten Öffnen vermissen zu lassen (#3670 review).
-    val currentDetail = detail?.let { captured ->
-        state.data.bookings.firstOrNull { it.id == captured.id } ?: captured
+    // Die gewählte Buchung kann sich durch einen Kern-Write (Domain, Kategorie …) ändern: lies
+    // den aktuellen Stand aus dem Snapshot, statt am alten Objekt zu kleben.
+    val openBooking = detail?.let { selected ->
+        state.data.bookings.firstOrNull { it.id == selected.id } ?: selected
     }
-    // `analyticsEpoch` steigt bei Tresorübernahme und nach jedem Bank-Schreibzugriff: eine automatisch
-    // synchronisierte Buchung lädt die Historie damit neu, statt bis zum nächsten Öffnen alt zu bleiben.
-    LaunchedEffect(currentDetail?.id, currentDetail?.merchantKey, state.vaultState, state.analyticsEpoch) {
-        val booking = currentDetail
-        if (booking == null) vm.clearMerchantHistory() else vm.loadMerchantHistory(booking)
+    // 4.8a/b: Händler-Historie und Logo der offenen Buchung kommen aus dem Kern; beim Schließen
+    // beide leeren. `analyticsEpoch` und `merchantSettingsRevision` steigen nach Schreibzugriffen,
+    // damit eine geänderte Domain sofort neu gelesen und geladen wird.
+    LaunchedEffect(
+        openBooking?.id,
+        openBooking?.merchantKey,
+        openBooking?.merchantDomain,
+        state.vaultState,
+        state.analyticsEpoch,
+        state.merchantSettingsRevision,
+    ) {
+        val booking = openBooking
+        if (booking == null) {
+            vm.clearMerchantHistory()
+            vm.clearMerchantLogo()
+        } else {
+            vm.loadMerchantHistory(booking)
+            vm.loadMerchantLogo(booking.merchantDomain)
+        }
     }
     // 4.5: die Serienliste steht nicht im Snapshot. Sie muss auch beim Öffnen der Buchungsdetails
     // da sein, damit die Karte den Ist-Turnus zeigt und nicht „nicht erkannt".
@@ -588,9 +600,17 @@ fun GiroCrabRoot(
         snackbarHostState.showSnackbar(message, withDismissAction = true, duration = SnackbarDuration.Indefinite)
         vm.clearError()
     }
-    LaunchedEffect(state.notice, locked) {
+    LaunchedEffect(state.notice, state.noticeDomain, state.privacyMode, locked) {
         if (locked) return@LaunchedEffect
-        val message = state.notice ?: return@LaunchedEffect
+        val notice = state.notice ?: return@LaunchedEffect
+        // Der Datenschutzmodus kann sich noch ändern, während der Hinweis queued oder sichtbar
+        // ist: deshalb erst beim Anzeigen verdecken, nicht nur beim Speichern (CodeRabbit #3741).
+        val domain = state.noticeDomain
+        val message = if (state.privacyMode && !domain.isNullOrEmpty()) {
+            notice.replace(domain, "••••••")
+        } else {
+            notice
+        }
         snackbarHostState.showSnackbar(message, withDismissAction = true)
         vm.clearNotice()
     }
@@ -928,10 +948,7 @@ fun GiroCrabRoot(
     // ModalBottomSheet opens its own window, which would draw ABOVE the lock overlay — gate it
     // like the AlertDialogs; `detail` stays set, so the sheet returns right after the unlock.
     if (!locked) {
-        detail?.let { shown ->
-            // Der Sheet-Eingang ist ein Schnappschuss; nach einer Korrektur liest der Kern neu.
-            // Anzeige und Entwürfe folgen deshalb dem aktuellen Stand aus state.data.
-            val current = state.data.bookings.firstOrNull { it.id == shown.id } ?: shown
+        openBooking?.let { current ->
             BookingDetailSheet(
                 current, state, vm,
                 onDismiss = { detail = null },

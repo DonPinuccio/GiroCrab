@@ -23,6 +23,10 @@ import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.time.LocalDate
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 import uniffi.girocrab_core.Account as CoreAccount
 import uniffi.girocrab_core.AccountKind as CoreAccountKind
 import uniffi.girocrab_core.AssetItem as CoreAssetItem
@@ -300,6 +304,24 @@ interface OwnVault : AutoCloseable {
      */
     fun merchantHistory(merchantKey: String, accountId: Long): MerchantHistory = MerchantHistory()
 
+    /**
+     * 4.8b: Setzt (`domain`) oder entfernt (`null`) die manuelle Logo-Domain eines Händlers
+     * (`Vault::set_merchant_domain`). Gibt die gespeicherte, normalisierte Domain zurück oder
+     * `null`, wenn die Zuordnung entfernt wurde. Der echte Handle wirft, wenn der Kern nicht
+     * antworten kann; ein Fake ohne Kern wirft ebenfalls, statt einen Erfolg vorzutäuschen.
+     */
+    fun setMerchantDomain(merchantKey: String, domain: String?): String? =
+        throw UnsupportedOperationException("setMerchantDomain läuft hier nicht über den Kern")
+
+    /**
+     * 4.8b: Zwischengespeichertes oder online geladenes Favicon einer Domain (`Vault::fetch_logo`,
+     * Tier 2). `null` bedeutet: Online-Logos sind aus, es gibt keins oder ein früherer Fehlschlag
+     * ist noch frisch — kein Fehler. Der echte Handle wirft nur, wenn der Kern selbst nicht lesen
+     * kann; eine leere Domain beantwortet der Kern ebenfalls mit `null`.
+     */
+    suspend fun fetchLogo(domain: String): ByteArray? = null
+
+
     // ---- Dokumente lesen (Block 4.1a) ----
     //
     // Lesen ist harmlos: ein Fake ohne Kern liefert leere Listen, 0 und leere Bytes. Die beiden
@@ -378,9 +400,8 @@ interface OwnVault : AutoCloseable {
         "autoMatchDocumentForAccount läuft hier nicht über den Kern",
     )
 
-    fun setMerchantRecognitionEnabled(enabled: Boolean): Unit {
+    fun setMerchantRecognitionEnabled(enabled: Boolean): Unit =
         throw UnsupportedOperationException("setMerchantRecognitionEnabled läuft hier nicht über den Kern")
-    }
 
     fun setBuiltinMerchantEnabled(key: String, enabled: Boolean): Unit {
         throw UnsupportedOperationException("setBuiltinMerchantEnabled läuft hier nicht über den Kern")
@@ -1808,6 +1829,12 @@ class NativeVaultOpener {
             return MerchantHistory(all = tally(raw.all), account = tally(raw.account))
         }
 
+        override fun setMerchantDomain(merchantKey: String, domain: String?): String? =
+            callWith("setMerchantDomain", merchantKey, domain) as? String
+
+        override suspend fun fetchLogo(domain: String): ByteArray? =
+            callSuspendWith("fetchLogo", domain) as? ByteArray
+
         override fun listAllDocuments(filter: DocumentFilter): List<DocumentInfo> {
             val coreFilter = CoreDocumentFilter(
                 accountId = filter.accountId,
@@ -2241,6 +2268,33 @@ class NativeVaultOpener {
                 )
             return invoke(method, vault, *args)
         }
+
+        /**
+         * Resolves a `suspend` binding by reflection: the generated Kotlin method takes a
+         * [Continuation] as its last JVM argument and returns either the value or
+         * [COROUTINE_SUSPENDED]. The binding resumes the same continuation from its callback; a
+         * later failure arrives as an exception there and propagates to the caller.
+         *
+         * A [kotlinx.coroutines.CancellableContinuation] is passed down so cancelling the caller
+         * (e.g. when the view-model scope is cleared) cancels the generated future instead of
+         * leaving it running against the captured vault handle until the core answers (#936).
+         */
+        private suspend fun callSuspendWith(name: String, vararg args: Any?): Any? =
+            suspendCancellableCoroutine<Any?> { cont ->
+                val candidates = vault.javaClass.methods.filter {
+                    it.parameterCount == args.size + 1 &&
+                        (it.name == name || it.name.startsWith("$name-"))
+                }
+                val method = candidates.firstOrNull { it.name == name } ?: candidates.firstOrNull()
+                    ?: throw IllegalStateException(
+                        "generated binding has no suspend '$name' with ${args.size} arguments",
+                    )
+                val callArgs: Array<Any?> = Array(args.size + 1) { i ->
+                    if (i < args.size) args[i] else cont
+                }
+                val result = invoke(method, vault, *callArgs)
+                if (result !== COROUTINE_SUSPENDED) cont.resume(result)
+            }
     }
 
     /**
