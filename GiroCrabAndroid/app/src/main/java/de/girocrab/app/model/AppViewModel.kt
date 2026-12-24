@@ -3596,19 +3596,23 @@ class AppViewModel(
 
     /** Ein Sheet, ein Schreibvorgang: alle geänderten Felder in einem queued Write. */
     fun saveAccountAll(account: Account, draft: AccountEditDraft) {
-        val basic = accountDetailChanges(
-            account, draft.name, draft.owner, draft.iban, draft.includeInTotal,
-        )
-        val more = accountMoreChanges(
-            account, draft.note, draft.colorHex, draft.archived, draft.kind,
-        )
+        // Vergleichsbasis ist der aktuelle Kernstand, nicht das beim Öffnen des Sheets
+        // eingefrorene Konto: nach einem teilweise gelungenen Write hat `reloadOnFailedWrite`
+        // einzelne Felder bereits übernommen, während der Entwurf im Sheet erhalten bleibt.
+        // Sonst ließe ein erneuter Save den geänderten Setter aus und schlösse das Sheet mit
+        // veraltetem Kernstand (#3670 review).
+        val current = _state.value.data.accounts.firstOrNull { it.id == account.id } ?: account
+        // Nur Felder schreiben, die der Nutzer im Sheet tatsächlich bearbeitet hat: ein während
+        // des offenen Sheets nachgeladener Inhaber (Bank-Sync) darf durch einen unveränderten
+        // Entwurf nicht gelöscht werden. Unberührte Felder vergleichen gegen `current`, damit ein
+        // erneuter Save nach einem teilweise gelungenen Write die offenen Felder erkennt
+        // (#3670 review).
+        val (basic, more, openingChanged) = accountSavePlan(current, draft)
         val ibanChange = basic.iban
         if (ibanChange != null && ibanChange.isNotBlank() && !isValidIban(ibanChange)) {
             _state.update { it.copy(error = "Die IBAN ist ungültig.") }
             return
         }
-        val openingChanged = account.balanceDerived && !account.archived &&
-            draft.openingCents != account.openingBalanceCents
         writeThrough(
             "Kontodaten speichern",
             local = { d ->
@@ -3650,7 +3654,7 @@ class AppViewModel(
                 v.setAccountOpeningBalance(
                     id,
                     draft.openingCents,
-                    if (draft.openingCents == null) "" else account.openingBalanceDate,
+                    if (draft.openingCents == null) "" else current.openingBalanceDate,
                 )
             }
             // Archivieren fällt in iOS zuletzt: es lädt danach alles neu.
@@ -7383,13 +7387,17 @@ class AppViewModel(
         outcome: CoreSyncLogOutcome, message: String, imported: Int,
     ) {
         if (vault == null || connectionId == null) return
-        val written = withContext(Dispatchers.IO) {
-            runCatching { vault.logSync(connectionId, source, outcome, message, imported) }
-        }
-        if (written.isSuccess) {
-            synchronized(recipientLock) {
-                if (ownVault === vault && _state.value.vaultState == VaultState.Own) {
-                    _state.update { it.copy(syncLogRevision = it.syncLogRevision + 1) }
+        // Schreiben und Veröffentlichen unter demselben Lock wie `clearSyncLog`: sonst kann ein
+        // Leeren dazwischen laufen und den frisch geschriebenen Eintrag wieder verdecken (#3670).
+        writeLock.withLock {
+            val written = withContext(Dispatchers.IO) {
+                runCatching { vault.logSync(connectionId, source, outcome, message, imported) }
+            }
+            if (written.isSuccess) {
+                synchronized(recipientLock) {
+                    if (ownVault === vault && _state.value.vaultState == VaultState.Own) {
+                        _state.update { it.copy(syncLogRevision = it.syncLogRevision + 1) }
+                    }
                 }
             }
         }
@@ -7855,3 +7863,12 @@ internal fun previewEvictionVictims(
     }
     return victims
 }
+
+/**
+ * SAF-DISPLAY_NAME bzw. letztes Pfadsegment ist unvertraute Eingabe: nur ein einzelner
+ * Dateiname ohne Verzeichnisbestandteile darf an den Kern-Import gehen (#3670 review).
+ */
+fun safeDocumentFileName(raw: String?): String =
+    raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()
+        ?.takeIf { it.isNotBlank() && it != "." && it != ".." }
+        ?: "beleg"
