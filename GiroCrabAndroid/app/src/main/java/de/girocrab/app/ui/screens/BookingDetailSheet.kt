@@ -71,6 +71,7 @@ import de.girocrab.app.model.Booking
 import de.girocrab.app.model.MerchantHistory
 import de.girocrab.app.model.MerchantHistoryState
 import de.girocrab.app.model.MerchantTally
+import de.girocrab.app.model.RecurrenceInterval
 import de.girocrab.app.model.TransferCause
 import de.girocrab.app.model.Category
 import de.girocrab.app.model.SplitPart
@@ -140,6 +141,15 @@ fun BookingDetailSheet(
     val masked = state.privacyMode
     val account = state.data.accounts.firstOrNull { it.id == booking.accountId }
     val sepa = remember(booking.purpose) { parseSepaFields(booking.purpose) }
+    // Der Sheet-Aufrufer kann den ursprünglich geöffneten Stand halten; nach einer
+    // Textkorrektur zählt der aktuelle Snapshot (CodeRabbit #3738).
+    val currentBooking = state.data.bookings.firstOrNull { it.id == booking.id } ?: booking
+    val recurringSeries = remember(
+        currentBooking.id,
+        currentBooking.recurrenceKey,
+        currentBooking.amountCents,
+        state.recurring,
+    ) { recurringSeriesFor(currentBooking, state.recurring) }
     // #3148: eine Kategorie auf einer Splitbuchung entfernt die Teile. Erst nachfragen.
     var pendingSplitCategory by remember(booking.id) { mutableStateOf<PendingSplitCategory?>(null) }
     // 4.5a: Gegenpartei/Verwendungszweck korrigieren (iOS `TextEditButton`).
@@ -321,6 +331,21 @@ fun BookingDetailSheet(
                     sepa.creditorId?.let { DetailRow("Gläubiger-ID", it, masked) }
                 }
             }
+
+            // 4.5: als wiederkehrend markieren / Turnus ändern (iOS `RecurringCard`).
+            RecurringCard(
+                booking = currentBooking,
+                series = recurringSeries,
+                masked = masked,
+                onSetInterval = { vm.markBookingRecurring(currentBooking.id, it) },
+                onSaveCustomDates = { dates ->
+                    vm.markBookingRecurring(currentBooking.id, RecurrenceInterval.Custom, dates)
+                },
+                onReset = vm::resetRecurring,
+                onIgnore = vm::ignoreRecurring,
+                pending = state.recurringPending,
+                recurringError = state.recurringError,
+            )
 
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {

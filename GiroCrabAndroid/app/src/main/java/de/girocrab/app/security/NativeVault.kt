@@ -8,6 +8,7 @@ import de.girocrab.app.model.CategorySuggestionBasis
 import de.girocrab.app.model.FlowTotals
 import de.girocrab.app.model.MerchantHistory
 import de.girocrab.app.model.MerchantTally
+import de.girocrab.app.model.RecurrenceInterval
 import de.girocrab.app.model.MandateScheme
 import de.girocrab.app.model.CategoryRole
 import de.girocrab.app.model.CategoryRoleChoice
@@ -48,6 +49,7 @@ import uniffi.girocrab_core.BookingKpiShare as CoreBookingKpiShare
 import uniffi.girocrab_core.PeriodCashflow as CorePeriodCashflow
 import uniffi.girocrab_core.SelectionFlow as CoreSelectionFlow
 import uniffi.girocrab_core.PeriodGranularity as CorePeriodGranularity
+import uniffi.girocrab_core.RecurrenceInterval as CoreRecurrenceInterval
 import uniffi.girocrab_core.Holding as CoreHolding
 import uniffi.girocrab_core.Rule as CoreRule
 import uniffi.girocrab_core.RuleSkips as CoreRuleSkips
@@ -120,6 +122,14 @@ data class CoreRecurringSeries(
     val nextDue: String,
     val occurrences: Long,
     val source: String,
+    /** `base_key`: matches `Booking.recurrenceKey` (4.5, mark recurring). */
+    val baseKey: String = "",
+    /** True when several contracts of one payee are told apart by amount. */
+    val amountSpecific: Boolean = false,
+    /** Only for `CUSTOM`: MM-DD days, e.g. `["03-15", "08-15"]`. */
+    val customDates: List<String> = emptyList(),
+    /** Latest booking of the series; carries a manual interval change. */
+    val lastBookingId: Long = 0L,
 )
 
 /** Ein Kern-Tag-Total (#3148): Nettosumme, nicht Kotlin-Einnahme/Ausgabe. */
@@ -238,6 +248,27 @@ interface OwnVault : AutoCloseable {
     /** Gibt eine manuell markierte Serie an die automatische Erkennung zurück (`reset_recurring`). */
     fun resetRecurring(seriesKey: String): Unit =
         throw UnsupportedOperationException("resetRecurring läuft hier nicht über den Kern")
+
+    /**
+     * Markiert die Serie einer Buchung als wiederkehrend (`mark_booking_recurring`) — die bestehende
+     * Serie wird auf den gewählten Turnus umgestellt, `Custom` braucht MM-DD-Daten.
+     */
+    fun markBookingRecurring(
+        bookingId: Long,
+        interval: RecurrenceInterval,
+        customDates: List<String> = emptyList(),
+    ): Unit = throw UnsupportedOperationException("markBookingRecurring läuft hier nicht über den Kern")
+
+    /**
+     * Markiert genau die Serie [seriesKey] (z. B. eine betragsgebundene Unter-Serie
+     * `basis#median`) als wiederkehrend — anders als [markBookingRecurring] gilt die
+     * Entscheidung nicht für alle Verträge derselben Gegenpartei.
+     */
+    fun markSeriesRecurring(
+        seriesKey: String,
+        interval: RecurrenceInterval,
+        customDates: List<String> = emptyList(),
+    ): Unit = throw UnsupportedOperationException("markSeriesRecurring läuft hier nicht über den Kern")
 
     /**
      * Tag-Summen aus dem Kern (`tag_totals`), mit Splitteilen und Erstattungsrollen.
@@ -1585,6 +1616,35 @@ class NativeVaultOpener {
             callWith("resetRecurring", seriesKey)
         }
 
+        override fun markBookingRecurring(
+            bookingId: Long,
+            interval: RecurrenceInterval,
+            customDates: List<String>,
+        ) {
+            callWith("markBookingRecurring", bookingId, coreRecurrenceInterval(interval), customDates)
+        }
+
+        override fun markSeriesRecurring(
+            seriesKey: String,
+            interval: RecurrenceInterval,
+            customDates: List<String>,
+        ) {
+            callWith("markSeriesRecurring", seriesKey, coreRecurrenceInterval(interval), customDates)
+        }
+
+        /**
+         * Der Kern nimmt sein UniFFI-Enum, nicht den App-Namen: Reflection muss den
+         * typisierten Enum-Wert übergeben, kein String.
+         */
+        private fun coreRecurrenceInterval(interval: RecurrenceInterval): CoreRecurrenceInterval =
+            when (interval) {
+                RecurrenceInterval.Monthly -> CoreRecurrenceInterval.MONTHLY
+                RecurrenceInterval.Quarterly -> CoreRecurrenceInterval.QUARTERLY
+                RecurrenceInterval.HalfYearly -> CoreRecurrenceInterval.HALF_YEARLY
+                RecurrenceInterval.Yearly -> CoreRecurrenceInterval.YEARLY
+                RecurrenceInterval.Custom -> CoreRecurrenceInterval.CUSTOM
+            }
+
         override fun previewFileImport(
             data: ByteArray,
             fileName: String,
@@ -1695,6 +1755,10 @@ class NativeVaultOpener {
                     nextDue = r.nextDue,
                     occurrences = r.occurrences.toLong(),
                     source = r.source.name,
+                    baseKey = r.baseKey,
+                    amountSpecific = r.amountSpecific,
+                    customDates = r.customDates,
+                    lastBookingId = r.lastBookingId,
                 )
             }
         }
