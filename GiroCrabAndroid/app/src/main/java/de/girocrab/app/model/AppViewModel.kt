@@ -625,6 +625,7 @@ class AppViewModel(
                 ++templateGeneration
                 closeOwnVault()
             }
+            documentFilter = DocumentFilter()
             ownVault = vault
             ownSnapshot = snapshot
             // Bankzugänge führt der Kern in einer eigenen Tabelle; sie kommen nicht mit dem Snapshot.
