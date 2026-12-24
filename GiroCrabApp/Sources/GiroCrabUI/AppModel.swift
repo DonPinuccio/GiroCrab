@@ -39,6 +39,7 @@ public final class AppModel {
                 savingsStore.accounts = []
                 savingsStore.loaded = false
                 savingsStore.editor = nil
+                reloadSecuritySymbols()
             }
             showRuleEditor = false
             ruleDraft = nil
@@ -897,6 +898,10 @@ public final class AppModel {
     /// Bumped to hand keyboard focus back to the booking list (e.g. Esc in the note field).
     var focusListToken = 0
     var showMoneyMoneyImport = false
+    /// Ticker symbol per ISIN (`AppModel+SecuritySymbols`).
+    var securitySymbols: [String: String] = [:]
+    /// Bumped by each reload of them: an off-main read started before is stale.
+    @ObservationIgnored var securitySymbolsGeneration = 0
     /// (demo, `--demo-sheet moneymoney`) canned preview so the sheet can be shown without a file.
     var demoImportPreview: MoneyMoneyImportPreview?
     /// (demo, `--demo-sheet moneymoney-db`) canned database preview with invented data.
@@ -1004,10 +1009,12 @@ public final class AppModel {
     /// write this vault's per-connection state (`historyIncomplete`, #1660).
     @ObservationIgnored var syncVaultRevision = 0
     /// Any assignment other than `showToast` marks the text as unchecked again.
-    var toast: String? { didSet { toastHiding = nil } }
+    var toast: String? { didSet { toastHiding = nil; toastIsNotice = false } }
     /// Names inside `toast` to mask while personal data is hidden; nil = not checked,
     /// the whole toast is hidden then (`ToastText`, #1998).
     var toastHiding: [String]?
+    /// The toast says that something was left unchanged: no success checkmark.
+    var toastIsNotice = false
     /// Text of the error alert. Clearing it also clears title and retry.
     var errorMessage: String? {
         didSet {
@@ -1161,6 +1168,10 @@ public final class AppModel {
     @ObservationIgnored var bankingPolicy: BankingPolicy = .shared
     /// Scheduled PSD2 sync loop (see PSD2Consent.swift).
     @ObservationIgnored var autoSyncTask: Task<Void, Never>?
+    /// The Mac's screen is locked (#3641): no scheduled fetch starts, so no bank
+    /// sends an approval nobody asked for; unlocking restarts the schedule.
+    @ObservationIgnored var screenLocked = false
+    @ObservationIgnored var screenLockObservers: [NSObjectProtocol] = []
     /// The running sync was started by the schedule: no login prompts, no error dialogs.
     var quietSyncConnectionID: Int64?
     /// What the last scheduled fetch did, for the menu bar popover (GitHub #546).
@@ -2427,6 +2438,10 @@ public final class AppModel {
 
     /// Cancels every task, drops the vault and clears what it loaded (shared by `lock()` and the app reset).
     func releaseVaultState() {
+        #if os(macOS)
+        // Before the main view and its toolbar go away (see `ToolbarSearch.endEditing`).
+        ToolbarSearch.endEditing()
+        #endif
         newCategoryRequest = nil
         splitCategoryRequest = nil
         scheduledBankSyncPaused = false

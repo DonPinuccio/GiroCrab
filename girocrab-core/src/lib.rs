@@ -23,6 +23,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod app_log;
 pub mod asset_classification;
 pub mod asset_counterbooking;
 pub mod assets;
@@ -80,6 +81,8 @@ mod schema;
 pub mod search_expr;
 pub mod secret;
 mod securities;
+pub mod security_prices;
+mod security_symbols;
 pub mod security_transactions;
 pub mod smart_search;
 pub mod standing_orders;
