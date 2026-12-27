@@ -344,26 +344,6 @@ extension AppModel {
         return unattended + live.filter { offersSyncAllPortal($0) && syncAllIncludesPortal($0.id) }
     }
 
-    /// A browser login opened by "Alle Konten abrufen" was closed (imported or closed
-    /// without import): on with the next login, unless a sync runs meanwhile. Closed without
-    /// an import (the login was not fetched since its window opened), it is named in the
-    /// closing "Übersprungen" notice like a skipped PIN or setup prompt.
-    func continueSyncBatchAfterPortal(generation: Int, connection: BankConnection, openedAt: Int64) {
-        guard generation == syncBatchGeneration, syncingConnectionID == nil, syncRunActive else { return }
-        let id = connection.id
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            // -1: never fetched, or the vault is gone
-            let lastSync = (try? await self.vaultOffMain {
-                try $0.listBankConnections().first { $0.id == id }?.lastSyncUnix ?? -1
-            }) ?? -1
-            guard generation == self.syncBatchGeneration, self.syncingConnectionID == nil,
-                  self.syncRun?.running?.connectionID == id else { return }  // not yet moved on by webLoginClosedInSyncRun
-            if lastSync < openedAt { self.syncRun?.skip(id, reason: Self.browserClosed) }
-            self.syncNextInQueue()
-        }
-    }
-
     /// A portal login of the batch the banking policy blocks: skipped and named at the end.
     func skipPortalInSyncBatch(_ connection: BankConnection) {
         guard syncRunActive else { return }
@@ -650,26 +630,43 @@ extension AppModel {
         syncRunBrowserImports[id] = imported
     }
 
-    /// A browser login of the run closed without a sync of its own: the run goes on. Only an
-    /// import the window reported (`webLoginImportedInSyncRun`) counts as fetched; any other
-    /// close leaves the login out.
-    func webLoginClosedInSyncRun(_ connection: BankConnection) {
+    /// A browser login of the run closed without a sync of its own: the run goes on. It counts
+    /// as fetched when the window reported an import (`webLoginImportedInSyncRun`) or, for a
+    /// portal login, when the core stored one since the window opened (`portalOpenedAt`, Unix
+    /// seconds). Any other close leaves the login out.
+    func webLoginClosedInSyncRun(_ connection: BankConnection, portalOpenedAt: Int64? = nil) {
         guard syncRunActive else { return }
         let generation = syncGeneration
+        let id = connection.id
         Task { @MainActor [weak self] in
             // a skip, a sync started from the browser session or a cancel acts first
-            guard let self, self.syncGeneration == generation, self.syncingConnectionID == nil,
-                  self.syncRun?.running?.connectionID == connection.id,
-                  self.pendingLogin == nil, self.setupRequest == nil, self.activeChallenge == nil,
-                  self.webLoginConnection == nil else { return }
-            if let imported = self.syncRunBrowserImports.removeValue(forKey: connection.id) {
-                self.syncRun?.finish(connection.id, imported: imported,
+            guard let self, self.runWaitsForClosedWebLogin(id, generation: generation) else { return }
+            if let imported = self.syncRunBrowserImports.removeValue(forKey: id) {
+                self.syncRun?.finish(id, imported: imported,
                                      detail: String(localized: "Im Browser-Fenster abgerufen"))
             } else {
-                self.syncRun?.skip(connection.id, reason: Self.browserClosed)
+                var fetched = false
+                if let portalOpenedAt {
+                    let lastSync = try? await self.vaultOffMain {
+                        try $0.listBankConnections().first { $0.id == id }?.lastSyncUnix
+                    }
+                    guard self.runWaitsForClosedWebLogin(id, generation: generation) else { return }
+                    if let lastSync = lastSync ?? nil { fetched = lastSync >= portalOpenedAt }
+                }
+                if fetched {
+                    self.syncRun?.finish(id, imported: nil, detail: nil)
+                } else {
+                    self.syncRun?.skip(id, reason: Self.browserClosed)
+                }
             }
             self.syncNextInQueue()
         }
+    }
+
+    /// The run still stands at the login whose browser window closed, with no other prompt open.
+    private func runWaitsForClosedWebLogin(_ id: Int64, generation: Int) -> Bool {
+        syncGeneration == generation && syncingConnectionID == nil && syncRun?.running?.connectionID == id
+            && pendingLogin == nil && setupRequest == nil && activeChallenge == nil && webLoginConnection == nil
     }
 
     /// Errors answered with a prompt (setup form, browser login, FinTS registration)

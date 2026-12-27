@@ -963,18 +963,11 @@ public final class AppModel {
                 if inBatch { skipPortalInSyncBatch(c) } else { showError(gate.title, gate.detail) }
                 return
             }
-            // a portal login of "Alle Konten abrufen" closed: on with the next login once
-            // its sheet is gone (RootView's onDismiss), so the next window is not opened
-            // while this one is still being dismissed
-            if webLoginConnection == nil, let id = portalBatchConnectionID, let closed = oldValue, closed.id == id {
-                portalBatchConnectionID = nil
-                let generation = syncBatchGeneration
-                let openedAt = portalBatchOpenedAt
-                afterWebLoginDismiss = { [weak self] in
-                    self?.continueSyncBatchAfterPortal(generation: generation, connection: closed, openedAt: openedAt)
-                }
+            if webLoginConnection == nil, let closed = oldValue {
+                let isPortal = portalBatchConnectionID == closed.id
+                if isPortal { portalBatchConnectionID = nil }
+                webLoginClosedInSyncRun(closed, portalOpenedAt: isPortal ? portalBatchOpenedAt : nil)
             }
-            if webLoginConnection == nil, let closed = oldValue { webLoginClosedInSyncRun(closed) }
         }
     }
     /// The portal login "Alle Konten abrufen" opened and waits for (`webLoginConnection`).
@@ -982,8 +975,6 @@ public final class AppModel {
     /// When that window opened (Unix seconds): a login not fetched since then was closed
     /// without an import and is named as skipped.
     @ObservationIgnored var portalBatchOpenedAt: Int64 = 0
-    /// Run after the browser login sheet has been dismissed (goes on with "Alle Konten abrufen").
-    @ObservationIgnored var afterWebLoginDismiss: (@MainActor () -> Void)?
     /// Bumped whenever a sync batch starts or ends: a continuation scheduled for an
     /// earlier batch must not resume a later one.
     @ObservationIgnored var syncBatchGeneration = 0
