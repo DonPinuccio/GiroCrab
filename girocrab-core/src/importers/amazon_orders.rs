@@ -351,12 +351,6 @@ impl crate::connectors::BankConnector for WebOnlyConnector {
     }
 }
 
-fn parse_capture(json: &str) -> Vec<Booking> {
-    serde_json::from_str::<Capture>(json)
-        .map(|c| bookings(&c.orders))
-        .unwrap_or_default()
-}
-
 #[uniffi::export]
 impl Vault {
     /// Imports the JSON captured from the Amazon order history (see module docs).
@@ -372,14 +366,22 @@ impl Vault {
                     message: "not an Amazon connection".into(),
                 });
             }
-            let mut parsed = parse_capture(&orders_json);
-            // every order found was already known and skipped (#1035): nothing new
-            let none_sent =
-                serde_json::from_str::<Capture>(&orders_json).is_ok_and(|c| c.orders.is_empty());
-            if parsed.is_empty() && !none_sent {
+            let capture = serde_json::from_str::<Capture>(&orders_json);
+            let mut parsed = capture
+                .as_ref()
+                .map(|c| bookings(&c.orders))
+                .unwrap_or_default();
+            // every order found was already known and skipped (#1035) or is cancelled: nothing new
+            let nothing_new = capture
+                .as_ref()
+                .is_ok_and(|c| c.orders.iter().all(|o| o.cancelled));
+            if parsed.is_empty() && !nothing_new {
                 return Err(CoreError::InvalidInput {
                     message: tr("Keine Bestellungen erkannt.").into(),
                 });
+            }
+            if let Ok(c) = &capture {
+                self.withdraw_cancelled_orders(connection_id, &c.orders)?;
             }
             self.heal_amazon_amounts(connection_id, &mut parsed)?;
             run.store(kind, to_fetch(connection_id, &name, parsed))
@@ -435,7 +437,56 @@ fn known_orders_before(
     Ok(codes)
 }
 
+/// Cancelled before it was billed: no total and no refund on the details page. A billed
+/// order whose money came back keeps its booking next to the refund.
+fn never_billed(o: &Order) -> bool {
+    o.cancelled
+        && order_cents(o).is_none()
+        && !o
+            .rows
+            .iter()
+            .any(|r| has(&r.label, &["erstattung", "refund"]))
+}
+
 impl Vault {
+    /// Takes back the bookings of orders cancelled after an earlier fetch stored them;
+    /// `bookings` only leaves out new ones. The synthetic balance follows.
+    fn withdraw_cancelled_orders(
+        &self,
+        connection_id: i64,
+        orders: &[Order],
+    ) -> Result<(), CoreError> {
+        let db = self.db()?;
+        let tx = db.unchecked_transaction()?;
+        for o in orders.iter().filter(|o| never_billed(o)) {
+            let stored: Option<(i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT t.id, t.account_id, t.amount_cents FROM transactions t
+                       JOIN accounts a ON a.id = t.account_id
+                      WHERE a.connection_id = ?1 AND a.external_ref = ?2 AND a.archived_unix IS NULL
+                        AND a.deleted_ms IS NULL AND t.external_id = ?3 AND t.deleted_ms IS NULL",
+                    rusqlite::params![
+                        connection_id,
+                        format!("amazon-orders-{connection_id}"),
+                        format!("amazon:{}", o.code.trim())
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((id, account, cents)) = stored else {
+                continue;
+            };
+            crate::sync_merge::withdraw_booking(&tx, id, crate::dates::now_ms())?;
+            tx.execute(
+                "UPDATE accounts SET balance_cents = balance_cents - ?1 WHERE id = ?2",
+                rusqlite::params![cents, account],
+            )?;
+            crate::opening_balance::refresh(&tx, account)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Order bookings already stored with a different total (e.g. the wrong
     /// 1,32 € read from "€1,329.00" by an older parser) are corrected in place;
     /// `store_fetch` only inserts new ids. The synthetic balance follows.
@@ -996,5 +1047,77 @@ mod tests {
                 .import_amazon_orders(conn, r#"{"orders":[{"code":"","date":"bald"}]}"#.into())
                 .is_err()
         );
+    }
+
+    const BILLED: &str = r#"{"orders":[
+        {"code":"302-1","date":"5. März 2026","items":[{"title":"Artikel A"}],
+         "rows":[{"label":"Gesamtsumme:","value":"25,00 €","bold":true}]},
+        {"code":"302-2","date":"6. März 2026","items":[{"title":"Artikel B"}],
+         "rows":[{"label":"Gesamtsumme:","value":"10,00 €","bold":true}]}]}"#;
+
+    /// Live bookings (id, cents) and the balance of the login's order account.
+    fn live(v: &Vault, conn: i64) -> (Vec<(String, i64)>, i64) {
+        let db = v.db().unwrap();
+        let mut st = db
+            .prepare(
+                "SELECT t.external_id, t.amount_cents FROM transactions t
+                   JOIN accounts a ON a.id = t.account_id
+                  WHERE a.connection_id = ?1 AND t.deleted_ms IS NULL ORDER BY t.external_id",
+            )
+            .unwrap();
+        let rows = st
+            .query_map([conn], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let balance = db
+            .query_row(
+                "SELECT balance_cents FROM accounts WHERE connection_id = ?1",
+                [conn],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (rows, balance)
+    }
+
+    /// Fetched first, cancelled at Amazon afterwards: the stored booking goes, once, and the
+    /// balance follows. The details page of such an order has no summary rows.
+    #[test]
+    fn order_cancelled_after_the_first_fetch_is_removed() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled");
+        Arc::clone(&v)
+            .import_amazon_orders(conn, BILLED.into())
+            .unwrap();
+        assert_eq!(live(&v, conn).1, -3500);
+        let cancelled = r#"{"code":"302-1","date":"5. März 2026",
+            "items":[{"title":"Artikel A"}],"rows":[],"cancelled":true}"#;
+        let other = r#"{"code":"302-2","date":"6. März 2026","items":[{"title":"Artikel B"}],
+            "rows":[{"label":"Gesamtsumme:","value":"10,00 €","bold":true}]}"#;
+        // read again with the other orders, then as the only one of the capture
+        for orders in [format!("{cancelled},{other}"), cancelled.to_string()] {
+            Arc::clone(&v)
+                .import_amazon_orders(conn, format!(r#"{{"orders":[{orders}]}}"#))
+                .unwrap();
+            assert_eq!(
+                live(&v, conn),
+                (vec![("amazon:302-2".to_string(), -1000)], -1000)
+            );
+        }
+    }
+
+    /// A billed order whose money came back keeps its booking next to the refund.
+    #[test]
+    fn cancelled_order_with_a_refund_keeps_its_booking() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-refund");
+        Arc::clone(&v)
+            .import_amazon_orders(conn, BILLED.into())
+            .unwrap();
+        let before = live(&v, conn);
+        let refunded = r#"{"orders":[{"code":"302-1","date":"5. März 2026","cancelled":true,
+            "rows":[{"label":"Summe der Erstattung","value":"25,00 €"}]}]}"#;
+        Arc::clone(&v)
+            .import_amazon_orders(conn, refunded.into())
+            .unwrap();
+        assert_eq!(live(&v, conn), before);
     }
 }
