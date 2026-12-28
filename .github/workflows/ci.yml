@@ -48,6 +48,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      issues: read
     outputs:
       mac-runner: ${{ steps.mac.outputs.label }}
       rust: ${{ steps.f.outputs.rust }}
@@ -165,7 +166,6 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          MAC_RUNNER: ${{ vars.MAC_RUNNER }}
         run: echo "label=$(scripts/ci-mac-runner/pick.sh)" >> "$GITHUB_OUTPUT"
 
   # Known vulnerabilities / unmaintained crates in Cargo.lock (RustSec). Warnings fail the job;
