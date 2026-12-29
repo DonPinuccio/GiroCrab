@@ -384,7 +384,9 @@ impl Vault {
                 self.withdraw_cancelled_orders(connection_id, &c.orders)?;
             }
             self.heal_amazon_amounts(connection_id, &mut parsed)?;
-            run.store(kind, to_fetch(connection_id, &name, parsed))
+            let summary = run.store(kind, to_fetch(connection_id, &name, parsed))?;
+            self.refresh_order_balance(connection_id)?;
+            Ok(summary)
         })
     }
 }
@@ -437,20 +439,16 @@ fn known_orders_before(
     Ok(codes)
 }
 
-/// Cancelled before it was billed: no total and no refund on the details page. A billed
-/// order whose money came back keeps its booking next to the refund.
+/// Cancelled before it was billed: the details page has no summary rows at all. Any row, also
+/// one that cannot be read, keeps the booking: a billed order stays next to its refund.
 fn never_billed(o: &Order) -> bool {
-    o.cancelled
-        && order_cents(o).is_none()
-        && !o
-            .rows
-            .iter()
-            .any(|r| has(&r.label, &["erstattung", "refund"]))
+    o.cancelled && o.rows.is_empty()
 }
 
 impl Vault {
     /// Takes back the bookings of orders cancelled after an earlier fetch stored them;
-    /// `bookings` only leaves out new ones. The synthetic balance follows.
+    /// `bookings` only leaves out new ones. Reversible: a capture that bills the order again
+    /// brings the booking back.
     fn withdraw_cancelled_orders(
         &self,
         connection_id: i64,
@@ -459,9 +457,9 @@ impl Vault {
         let db = self.db()?;
         let tx = db.unchecked_transaction()?;
         for o in orders.iter().filter(|o| never_billed(o)) {
-            let stored: Option<(i64, i64, i64)> = tx
+            let stored: Option<i64> = tx
                 .query_row(
-                    "SELECT t.id, t.account_id, t.amount_cents FROM transactions t
+                    "SELECT t.id FROM transactions t
                        JOIN accounts a ON a.id = t.account_id
                       WHERE a.connection_id = ?1 AND a.external_ref = ?2 AND a.archived_unix IS NULL
                         AND a.deleted_ms IS NULL AND t.external_id = ?3 AND t.deleted_ms IS NULL",
@@ -470,20 +468,33 @@ impl Vault {
                         format!("amazon-orders-{connection_id}"),
                         format!("amazon:{}", o.code.trim())
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| r.get(0),
                 )
                 .optional()?;
-            let Some((id, account, cents)) = stored else {
-                continue;
-            };
-            crate::sync_merge::withdraw_booking(&tx, id, crate::dates::now_ms())?;
-            tx.execute(
-                "UPDATE accounts SET balance_cents = balance_cents - ?1 WHERE id = ?2",
-                rusqlite::params![cents, account],
-            )?;
-            crate::opening_balance::refresh(&tx, account)?;
+            if let Some(id) = stored {
+                crate::sync_merge::withdraw_booking(&tx, id, crate::dates::now_ms())?;
+            }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The order account has no balance of its own: opening balance + Σ bookings. Written after
+    /// every import, because withdrawn and returning bookings do not go through the increments
+    /// of `store_fetch`.
+    fn refresh_order_balance(&self, connection_id: i64) -> Result<(), CoreError> {
+        let db = self.db()?;
+        let account: Option<i64> = db
+            .query_row(
+                "SELECT id FROM accounts WHERE connection_id = ?1 AND external_ref = ?2
+                    AND archived_unix IS NULL AND deleted_ms IS NULL",
+                rusqlite::params![connection_id, format!("amazon-orders-{connection_id}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = account {
+            crate::opening_balance::recompute(&db, id)?;
+        }
         Ok(())
     }
 
@@ -539,6 +550,13 @@ impl Vault {
             }
             if let Some((id, external_id, old, amount_ms, deleted)) = old {
                 if deleted.is_some() {
+                    // a withdrawn order may come back with this import, then with today's total
+                    if old != b.cents {
+                        tx.execute(
+                            "UPDATE transactions SET amount_cents = ?1, amount_ms = ?3 WHERE id = ?2",
+                            rusqlite::params![b.cents, id, crate::dates::now_ms().max(amount_ms + 1)],
+                        )?;
+                    }
                     b.id = external_id;
                     continue;
                 }
@@ -1119,5 +1137,48 @@ mod tests {
             .import_amazon_orders(conn, refunded.into())
             .unwrap();
         assert_eq!(live(&v, conn), before);
+    }
+
+    /// A summary row that cannot be read is no proof that nothing was billed.
+    #[test]
+    fn cancelled_order_with_an_unreadable_total_keeps_its_booking() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-unreadable");
+        Arc::clone(&v)
+            .import_amazon_orders(conn, BILLED.into())
+            .unwrap();
+        let before = live(&v, conn);
+        let unreadable = r#"{"orders":[{"code":"302-1","date":"5. März 2026","cancelled":true,
+            "rows":[{"label":"Gesamtbetrag für diese Bestellung","value":"1.234.567"}]}]}"#;
+        Arc::clone(&v)
+            .import_amazon_orders(conn, unreadable.into())
+            .unwrap();
+        assert_eq!(live(&v, conn), before);
+    }
+
+    /// An order billed after all comes back with its current total, and the balance counts it once.
+    #[test]
+    fn withdrawn_order_returns_with_its_current_total() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-returns");
+        let import = |json: &str| {
+            Arc::clone(&v)
+                .import_amazon_orders(conn, json.into())
+                .unwrap();
+        };
+        import(BILLED);
+        import(r#"{"orders":[{"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true}]}"#);
+        assert_eq!(live(&v, conn).1, -1000);
+        for _ in 0..2 {
+            import(&BILLED.replace("25,00", "30,00"));
+            assert_eq!(
+                live(&v, conn),
+                (
+                    vec![
+                        ("amazon:302-1".to_string(), -3000),
+                        ("amazon:302-2".to_string(), -1000)
+                    ],
+                    -4000
+                )
+            );
+        }
     }
 }
