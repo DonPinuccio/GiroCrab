@@ -45091,6 +45091,16 @@
         }
       }
     },
+    "Weitere Aktionen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "More Actions"
+          }
+        }
+      }
+    },
     "Weitere Buchungen" : {
       "extractionState" : "manual",
       "localizations" : {
