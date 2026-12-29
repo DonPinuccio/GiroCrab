@@ -96,6 +96,7 @@ extension AppModel {
         syncRun?.start(connection.id)
         // a new attempt: an import an earlier browser window reported does not count for it
         syncRunBrowserImports[connection.id] = nil
+        syncRunPortalNotes[connection.id] = nil
         // Bitcoin Core on a Mac without a node (the vault came over iCloud): not fetched here,
         // its balance comes from the Mac running the node
         if connection.connector == .bitcoinCore, !isDemo,
@@ -500,7 +501,8 @@ extension AppModel {
     /// on with the next one (on the last one it ends the batch with its notice).
     func skipCurrentSync() {
         guard syncRunActive, activeTransfer == nil else { cancelSync(); return }
-        if let id = activeChallenge?.connection.id ?? syncingConnectionID {
+        // neither is set while a closed browser window is looked up (`webLoginClosedInSyncRun`)
+        if let id = activeChallenge?.connection.id ?? syncingConnectionID ?? syncRun?.running?.connectionID {
             syncRun?.skip(id, reason: Self.skippedByUser)
             syncRunBrowserImports[id] = nil
         }
@@ -647,6 +649,14 @@ extension AppModel {
         syncRunBrowserImports[id] = imported
     }
 
+    /// A portal window of the run stored a capture: what it left out stays in the login's row,
+    /// so the window does not close by itself as after a complete fetch.
+    func notePortalImportInSyncRun(_ id: Int64, _ s: SyncSummary) {
+        let details = syncRunDetails(s)
+        guard syncRun?.status(of: id) == .running, !details.isEmpty else { return }
+        syncRunPortalNotes[id] = details.joined(separator: " · ")
+    }
+
     /// A browser login of the run closed without a sync of its own: the run goes on. It counts
     /// as fetched when the window reported an import (`webLoginImportedInSyncRun`) or, for a
     /// portal login, when the core stored one since the window opened (`portalOpenedAt`, Unix
@@ -671,7 +681,7 @@ extension AppModel {
                     if let lastSync = lastSync ?? nil { fetched = lastSync >= portalOpenedAt }
                 }
                 if fetched {
-                    self.syncRun?.finish(id, imported: nil, detail: nil)
+                    self.syncRun?.finish(id, imported: nil, detail: self.syncRunPortalNotes.removeValue(forKey: id))
                 } else {
                     self.syncRun?.skip(id, reason: Self.browserClosed)
                 }
@@ -747,6 +757,13 @@ extension AppModel {
     /// Toast suffix for bookings the bank delivered for archived accounts.
     static func skippedArchivedNote(_ s: SyncSummary) -> String {
         s.transactionsSkippedArchived == 0 ? "" : " · " + String(localized: "\(s.transactionsSkippedArchived) Buchungen archivierter Konten übersprungen")
+    }
+
+    /// What a fetch left out or found besides its bookings, for the login's row in the window.
+    private func syncRunDetails(_ s: SyncSummary) -> [String] {
+        // both notes start with " · " for the toast
+        syncNoticeDetails(s) + [Self.skippedArchivedNote(s), Self.historyNote(s)].filter { !$0.isEmpty }
+            .map { String($0.dropFirst(" · ".count)) }
     }
 
     private func syncNextInQueue() {
@@ -1008,11 +1025,7 @@ extension AppModel {
                 let quiet = quietSyncConnectionID == connection.id
                 if !quiet, syncRun?.status(of: connection.id) == .running {
                     // the window's row tells it instead of a notice
-                    var parts = syncNoticeDetails(s)
-                    // both notes start with " · " for the toast
-                    for note in [Self.skippedArchivedNote(s), Self.historyNote(s)] where !note.isEmpty {
-                        parts.append(String(note.dropFirst(" · ".count)))
-                    }
+                    var parts = syncRunDetails(s)
                     if let n = s.postboxDocuments, n > 0 { parts.append(Self.postboxNote(s, connection)) }
                     syncRun?.finish(connection.id, imported: Int(s.transactionsImported),
                                     detail: parts.isEmpty ? nil : parts.joined(separator: " · "))
