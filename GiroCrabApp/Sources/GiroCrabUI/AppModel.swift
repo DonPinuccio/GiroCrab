@@ -186,7 +186,11 @@ public final class AppModel {
     /// it — the booking list count alone does not move, it is a proof view.
     var totalsVersion = 0
     /// Flows of the selected account/group in the selected period; nil = not loaded yet.
-    var selectionFlow: (consumption: Int64, invested: Int64, income: Int64)? { didSet { refreshOtherCurrencies() } }
+    var selectionFlow: (consumption: Int64, invested: Int64, income: Int64)? {
+        didSet { selectionFlowVersion &+= 1; refreshOtherCurrencies() }
+    }
+    /// Counts what was published in `selectionFlow`: a load that started before the latest one drops its own figures.
+    @ObservationIgnored private(set) var selectionFlowVersion = 0
     /// „Ohne Kategorie“ badge while list filters narrow the sums; nil = the accounts' own counts (#357).
     /// Any count published here is newer than the one `reloadUncategorizedCount` may still be loading (#2479).
     var uncategorizedFilteredCount: Int? { didSet { uncategorizedCountTask?.cancel() } }
@@ -210,11 +214,13 @@ public final class AppModel {
     /// Display-only issuer data from the request that produced the current history.
     var historyCreditSnapshot: UsedCreditDisplay.HistoryProjection?
     /// Monthly sums of the selected category incl. subcategories (chart above its bookings, #502).
-    var categoryHistory: [CategoryPeriodSum] = []
+    var categoryHistory: [CategoryPeriodSum] = [] { didSet { categoryChartVersion &+= 1 } }
     /// Currency of `categoryHistory`, set with it: that of the one account the category is narrowed to, else EUR.
     var categoryHistoryCurrency = "EUR"
     /// What the selected category holds in currencies other than EUR (#1049): "Zusätzlich: …" in the header.
-    var categoryOtherCurrencies: [CurrencyAmount] = []
+    var categoryOtherCurrencies: [CurrencyAmount] = [] { didSet { categoryChartVersion &+= 1 } }
+    /// Counts every write of these two, like `selectionFlowVersion`.
+    @ObservationIgnored private(set) var categoryChartVersion = 0
     /// Bar width of the category chart (#557); `.automatic` follows the global setting (months if that is automatic too).
     var categoryBarUnit: BalanceBarUnit = .automatic
     var advanziaWorkflow: AdvanziaWorkflow?
