@@ -336,7 +336,10 @@ public final class AppModel {
     /// and other window-level views read this instead of the selection: assigning an equal
     /// value does not notify, so a switch between accounts or categories leaves them alone
     /// (re-running them re-created and re-laid out every column of the window).
-    private(set) var mainColumn: MainColumn = .bookings
+    private(set) var mainColumn: MainColumn = .bookings {
+        // leaving „Lastschriften“ takes its collection form off the screen (`showsOrderSheet`)
+        didSet { if oldValue == .directDebits, mainColumn != oldValue { resumePaymentLink() } }
+    }
     /// The column shows „Alle Konten“ / „Neue Umsätze“: flags instead of `shownSelection`, so a
     /// switch between categories leaves the views reading them alone.
     private(set) var showsOverview = true
@@ -878,7 +881,9 @@ public final class AppModel {
     var creditorID = ""
     var suggestedCreditorID = ""
     var collectionLines: [CollectionLine] = []
-    var showCollectionSheet = false { didSet { if showCollectionSheet != oldValue { cancelOrderStart() } } }
+    var showCollectionSheet = false {
+        didSet { if showCollectionSheet != oldValue { cancelOrderStart() }; if !showCollectionSheet { resumePaymentLink() } }
+    }
     /// Returned collections (Rücklastschriften) not yet marked as seen, and the bookings of the selected mandate (#143).
     var openMandateReturns: [MandateBooking] = []
     var mandateBookings: [MandateBooking] = []
@@ -1189,7 +1194,7 @@ public final class AppModel {
     @ObservationIgnored var accountsLoaded = false
     /// A transfer form is being swapped for the batch form or back: closing the one must not let a
     /// waiting link take the form before the other opens (`switchToBatchTransfer`, `switchToSingleTransfer`).
-    @ObservationIgnored var transferKindSwitching = false
+    var transferKindSwitching = false
     /// Opt-in clipboard check (#663): pasteboard `changeCount` last looked at, so the same
     /// content is offered once. Never the content itself; in memory only.
     var clipboardChangeCountHandled: Int?
