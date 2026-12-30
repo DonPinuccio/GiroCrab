@@ -1685,7 +1685,7 @@ fn store_fetch_inner(
                 | ConnectorKind::AmericanExpress
                 | ConnectorKind::AmazonVisa
         ) {
-            reversal_refs::separate_reversals(&tx, connection_id, &mut data.transactions)?;
+            reversal_refs::separate_reversals(&tx, kind, connection_id, &mut data.transactions)?;
         }
         for (r, old_name, new_name) in &data.name_updates {
             if new_name.trim().is_empty() || old_name == new_name {
