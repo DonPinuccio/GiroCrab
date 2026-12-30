@@ -2701,37 +2701,12 @@ fn store_fetch_inner(
             .filter(|p| !p.is_empty())
             .map(|p| format!("{}%", p.replace('%', "").replace('_', "\\_")))
             .unwrap_or_default();
-        tx.execute(
-            "UPDATE transactions SET deleted_ms = ?1
-              WHERE external_id LIKE 'pending-%' AND deleted_ms IS NULL
-                -- web-portal holds (#629) are settled or discarded explicitly
-                AND external_id NOT LIKE 'pending-hold-portal-%'
-                AND external_id NOT LIKE ?3
-                AND (?2 = '' OR external_id NOT LIKE ?2 ESCAPE '\\') AND (
-                (imported_unix < strftime('%s','now') - 14*86400
-                 AND (booking_text NOT LIKE ?4
-                      OR booking_date <= date('now', 'localtime', '-14 days')))
-                OR EXISTS (
-                    SELECT 1 FROM transactions r WHERE r.account_id = transactions.account_id
-                      AND r.deleted_ms IS NULL
-                      AND r.external_id NOT LIKE 'pending-%' AND r.external_id NOT LIKE 'advanzia-hold-%' AND r.amount_cents = transactions.amount_cents
-                      AND (r.end_to_end_id = substr(transactions.external_id, 9)
-                           OR (r.booking_date >= transactions.booking_date
-                               AND (r.counterparty_iban = transactions.counterparty_iban
-                               -- a batch booking carries no recipient IBAN; banks put
-                               -- whatever they like there (often the own account). So a
-                               -- batch only matches a booking that says \"Sammel…\" itself,
-                               -- shortly after it was placed: a same-sized single payment
-                               -- must not hide it.
-                               OR (transactions.booking_text LIKE 'Sammelüberweisung%'
-                                   AND (r.booking_text LIKE '%Sammel%' OR r.purpose LIKE '%Sammel%')
-                                   AND r.booking_date <= date(transactions.booking_date, '+7 days')))))))",
-            params![
-                crate::dates::now_ms(),
-                managed_hold_like,
-                fints_hold_like,
-                unclear_like
-            ],
+        settle_sent_transfers(
+            &tx,
+            &inserted_ids,
+            &managed_hold_like,
+            &fints_hold_like,
+            &unclear_like,
         )?;
         // the bank's FinTS hold for an order replaces its optimistic booking (#3056)
         settle_by_new_holds(&tx, new_holds)?;
@@ -5085,6 +5060,103 @@ struct NewHold {
     currency: String,
     iban: String,
     e2e: String,
+}
+
+/// Drops the optimistic bookings of sent transfers the bank has booked by now, or that expired.
+/// A booking stands for one transfer, and one stored before the transfer was sent is an earlier
+/// payment, unless it names the transfer. So a transfer settled before still counts: its booking
+/// does not settle the next equal one. That booking was stored before the transfer went, or, when
+/// a hold replaced the transfer, up to 14 days after it was sent. A later one is not its own: the
+/// user may have deleted a transfer the bank refused and sent it again.
+fn settle_sent_transfers(
+    tx: &rusqlite::Connection,
+    inserted: &HashSet<i64>,
+    // LIKE patterns of holds that are settled elsewhere
+    managed_hold_like: &str,
+    fints_hold_like: &str,
+    // LIKE pattern of the text of orders with unclear status
+    unclear_like: &str,
+) -> CoreResult<()> {
+    const EXPIRED: &str = "(p.imported_unix < strftime('%s','now') - 14*86400
+         AND (p.booking_text NOT LIKE ?3
+              OR p.booking_date <= date('now', 'localtime', '-14 days')))";
+    // (id, still in the list, expired), oldest first; an expired one takes only what is left
+    let sent: Vec<(i64, bool, bool)> = tx
+        .prepare_cached(&format!(
+            "SELECT p.id, p.deleted_ms IS NULL, {EXPIRED} FROM transactions p
+              WHERE p.external_id LIKE 'pending-%'
+                -- web-portal holds (#629) are settled or discarded explicitly
+                AND p.external_id NOT LIKE 'pending-hold-portal-%'
+                AND p.external_id NOT LIKE ?2
+                AND (?1 = '' OR p.external_id NOT LIKE ?1 ESCAPE '\\')
+                AND (p.deleted_ms IS NULL
+                     -- settled ones as long as their booking could also be a listed one's
+                     OR p.external_id NOT LIKE 'pending-hold-%'
+                        AND MAX(p.imported_unix + 14*86400, p.deleted_ms / 1000) >= (
+                            SELECT MIN(q.imported_unix) FROM transactions q
+                             WHERE q.external_id LIKE 'pending-%' AND q.deleted_ms IS NULL
+                               AND q.external_id NOT LIKE 'pending-hold-%'))
+              ORDER BY p.deleted_ms IS NULL AND {EXPIRED}, p.imported_unix, p.id"
+        ))?
+        .query_map([managed_hold_like, fints_hold_like, unclear_like], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    if !sent.iter().any(|&(_, live, _)| live) {
+        return Ok(());
+    }
+    // the bookings that may be the transfer's, and whether they name it or came after it
+    let mut booked = tx.prepare_cached(
+        "SELECT r.id, p.external_id = 'pending-' || r.end_to_end_id
+                      OR p.deleted_ms IS NOT NULL OR r.imported_unix > p.imported_unix
+           FROM transactions p JOIN transactions r ON r.account_id = p.account_id
+            AND r.deleted_ms IS NULL
+            AND r.external_id NOT LIKE 'pending-%' AND r.external_id NOT LIKE 'advanzia-hold-%' AND r.amount_cents = p.amount_cents
+            AND (p.external_id = 'pending-' || r.end_to_end_id
+                 OR (r.booking_date >= p.booking_date
+                     AND (r.counterparty_iban = p.counterparty_iban
+                     -- a batch booking carries no recipient IBAN; banks put
+                     -- whatever they like there (often the own account). So a
+                     -- batch only matches a booking that says \"Sammel…\" itself,
+                     -- shortly after it was placed: a same-sized single payment
+                     -- must not hide it.
+                     OR (p.booking_text LIKE 'Sammelüberweisung%'
+                         AND (r.booking_text LIKE '%Sammel%' OR r.purpose LIKE '%Sammel%')
+                         AND r.booking_date <= date(p.booking_date, '+7 days')))))
+          WHERE p.id = ?1
+            -- what a transfer that is gone can have used up
+            AND (p.deleted_ms IS NULL OR p.external_id = 'pending-' || r.end_to_end_id
+                 OR (r.imported_unix >= p.imported_unix
+                     AND (r.imported_unix <= p.deleted_ms / 1000
+                          OR (r.imported_unix <= p.imported_unix + 14*86400
+                              -- the hold that replaced it came with the same fetch
+                              AND EXISTS (SELECT 1 FROM transactions h
+                                   WHERE h.account_id = p.account_id AND h.external_id LIKE 'pending-hold-%'
+                                     AND h.amount_cents = p.amount_cents
+                                     AND (h.counterparty_iban = p.counterparty_iban
+                                          OR p.external_id = 'pending-' || h.end_to_end_id)
+                                     AND h.imported_unix BETWEEN MAX(p.imported_unix, p.deleted_ms / 1000 - 60)
+                                                             AND p.deleted_ms / 1000)))))
+            -- the bank names another transfer of the app
+            AND NOT EXISTS (SELECT 1 FROM transactions o
+                 WHERE o.account_id = p.account_id AND o.id <> p.id
+                   AND r.end_to_end_id <> '' AND o.external_id = 'pending-' || r.end_to_end_id)
+          ORDER BY p.external_id = 'pending-' || r.end_to_end_id DESC, r.imported_unix, r.booking_date, r.id",
+    )?;
+    let mut taken = HashSet::new();
+    for (id, live, expired) in sent {
+        let booking = booked
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(i64, bool)>, _>>()?
+            .into_iter()
+            .find(|(b, fits)| (*fits || inserted.contains(b)) && !taken.contains(b))
+            .map(|(b, _)| b);
+        taken.extend(booking);
+        if live && (expired || booking.is_some()) {
+            crate::sync_merge::soft_delete_booking(tx, id)?;
+        }
+    }
+    Ok(())
 }
 
 /// The optimistic transfer bookings that a FinTS hold of this fetch stands for
