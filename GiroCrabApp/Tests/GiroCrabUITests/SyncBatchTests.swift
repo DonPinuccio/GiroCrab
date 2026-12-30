@@ -449,28 +449,43 @@ final class SyncBatchTests: XCTestCase {
         try startRun(ids)
         try await waitUntil("first window") { model.webLoginConnection?.id == ids[0] }
         model.webLoginConnection = nil
+        await Task.yield()   // the lookup has begun; its answer comes back to the main actor after this test's turn
+        XCTAssertEqual(model.syncRun?.status(of: ids[0]), .running)
         model.skipCurrentSync()
         XCTAssertEqual(model.syncRun?.status(of: ids[0]), .skipped(reason: AppModel.skippedByUser))
         try await waitUntil("second window") { model.webLoginConnection?.id == ids[1] }
+        // the late answer of the lookup changes nothing
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(model.syncRun?.status(of: ids[0]), .skipped(reason: AppModel.skippedByUser))
+        XCTAssertEqual(model.syncRun?.status(of: ids[1]), .running)
+        XCTAssertEqual(model.webLoginConnection?.id, ids[1])
         model.webLoginConnection = nil
         try await waitUntil("run over") { model.syncRun?.isFinished == true }
     }
 
     /// An import that left something out says so in its row, and the window stays open.
-    func testAPortalImportThatLeftBookingsOutKeepsItsNote() async throws {
+    /// One window can store several captures: a later note does not replace an earlier one.
+    func testAPortalImportThatLeftBookingsOutKeepsItsNotes() async throws {
         let (vault, ids) = try portalLogins(1)
         defer { model.cancelAllSync(); model.demoActive = true }
         try startRun(ids)
         try await waitUntil("window") { model.webLoginConnection?.id == ids[0] }
         var summary = try vault.importAmazonOrders(connectionId: ids[0], ordersJson: #"{"orders":[]}"#)
+        let connection = try XCTUnwrap(model.connections.first { $0.id == ids[0] })
         summary.transactionsSkippedArchived = 2
-        model.notePortalImportInSyncRun(ids[0], summary)
+        let archived = String(AppModel.skippedArchivedNote(summary).dropFirst(3))
+        model.notePortalImportInSyncRun(connection, summary)
+        model.notePortalImportInSyncRun(connection, summary)
+        summary.transactionsSkippedArchived = 0
+        summary.historyIncomplete = true
+        let history = String(AppModel.historyNote(summary).dropFirst(3))
+        model.notePortalImportInSyncRun(connection, summary)
         model.webLoginConnection = nil
         try await waitUntil("run over") { model.syncRun?.isFinished == true }
         guard case .done(_, let detail?)? = model.syncRun?.status(of: ids[0]) else {
             return XCTFail("note lost: \(String(describing: model.syncRun?.status(of: ids[0])))")
         }
-        XCTAssertEqual(detail, String(AppModel.skippedArchivedNote(summary).dropFirst(3)))
+        XCTAssertEqual(detail, "\(archived) · \(history)")
         XCTAssertEqual(model.syncRun?.closesItself, false)
     }
 
