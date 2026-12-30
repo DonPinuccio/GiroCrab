@@ -1389,7 +1389,7 @@ public final class AppModel {
     // MARK: State used by AppModel+Documents.swift
 
     /// Folder that receives a copy of every document (nil = off). Per Mac, not per vault.
-    var documentMirrorPath: String? = AppDefaults.store.string(forKey: "documents.mirrorDir")
+    var documentMirrorPath: String? = VaultKeyManager.isThrowAwayRun ? nil : AppDefaults.store.string(forKey: "documents.mirrorDir")
     /// Result of the latest mirror run, for the settings.
     var documentMirrorStatus: String?
     var mirrorRunning = false
@@ -1473,7 +1473,8 @@ public final class AppModel {
             GiroCrabCore.setLanguage(code: options.simulateSystemLanguage ?? AppLanguage.coreCode)
         }
         if options.freshVault {
-            openFreshVault()
+            // refused: the demo, never on to the normal start with the user's own vault
+            if let refusal = Self.ownVaultRefusal { openDemoVault(); showOwnVaultRefusal(refusal) } else { openFreshVault() }
             return
         }
         if !options.demoSeed {
@@ -1748,7 +1749,7 @@ public final class AppModel {
     /// Opens the MoneyMoney import. An import belongs in the own vault, so the
     /// demo data an empty vault starts with is left first.
     func openMoneyMoneyImport() {
-        if options.demoSeed { showMoneyMoneyImport = true; return }
+        if options.demoSeed, Self.ownVaultRefusal == nil { showMoneyMoneyImport = true; return }
         runInOwnVault { [self] in showMoneyMoneyImport = true }
     }
 
@@ -2082,6 +2083,8 @@ public final class AppModel {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent(AppVariant.folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        // The file `openFreshVault` made, also after locking it.
+        if VaultKeyManager.launchOptions.freshVault { return tempVaultURL("GiroCrab-Fresh") }
         // Keychain bypass (dev): separate file, so the real vault is never opened with the throw-away key.
         return base.appendingPathComponent(VaultKeyManager.keychainBypassed ? "tresor-dev.girocrab" : "tresor.girocrab")
     }
@@ -2128,11 +2131,32 @@ public final class AppModel {
         for _ in 0..<300 where freeingVault != nil { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
+    /// A demo run has no vault for the user's own accounts: it would be locked with a key that is in the
+    /// source code, and be missing at the next normal start. Development builds may open one.
+    static var ownVaultRefusal: String? {
+        guard VaultKeyManager.isThrowAwayRun, !VaultKeyManager.allowsDeveloperVault else { return nil }
+        return String(localized: "Das ist ein Demo-Lauf. Um eigene Konten anzulegen, starten Sie GiroCrab ohne Startoptionen oder Umgebungsvariablen für Demo oder Entwicklung.")
+    }
+
+    func showOwnVaultRefusal(_ text: String) {
+        showToast(text, notice: true)
+        ownVaultRefusals += 1
+    }
+    /// Counts them: a second refusal has the same text and changes `toast` no more.
+    private(set) var ownVaultRefusals = 0
+
+    /// Development builds only: a release build refuses that vault. Never in a picture.
+    private func warnAboutDeveloperVault() {
+        guard VaultKeyManager.keychainBypassed, !demoActive, options.screenshotPath == nil else { return }
+        showToast(String(localized: "Entwickler-Tresor: Sein Schlüssel ist öffentlich bekannt. Bitte keine echten Zugangsdaten eintragen."), notice: true)
+    }
+
     func unlock() {
         // a reset waits for the vault file before it deletes it: nothing may open it meanwhile
         guard vaultState != .unlocking, !isResettingApp else { return }
         demoDismissedLock = false
         lockPreview = false
+        if Self.ownVaultRefusal != nil { openDemoVault(); return } // e.g. „Sperrbildschirm testen“
         vaultState = .unlocking
         Task {
             do {
@@ -2150,6 +2174,7 @@ public final class AppModel {
                 Self.debugLog("unlock: vault=\(Self.vaultURL.lastPathComponent) size=\(fileSize) key_created_new=\(keyManager.lastUnlockCreatedKey)")
                 self.vaultKeyRead(created: keyManager.lastUnlockCreatedKey, vaultExists: existingSize > 0)
                 guard let v = try await self.openOwnVault(path: Self.vaultURL.path, key: keys[0], others: Array(keys.dropFirst())) else { return }
+                self.warnAboutDeveloperVault()
                 if CloudSyncManager.shared.isEnabled {
                     await self.performSyncOrAutoAdopt(vault: v)
                 }
@@ -2209,7 +2234,7 @@ public final class AppModel {
         StartupClock.mark("own vault opened (background)")
         // A first start or a vault known to be empty (demo) has nothing to lock.
         if lockAfterOpening, !isEmpty || mayHoldRealData {
-            if !isEmpty { AppDefaults.store.set(true, forKey: Self.realDataKey) }
+            if !isEmpty { Self.rememberRealData(true) }
             // Unlocked from the demo: that goes as well. Not otherwise, it would forget a paused sync.
             if demoActive { releaseVaultState() }
             // as after `lock()`: no automatic prompt, a waiting add or import is dropped
@@ -2242,7 +2267,7 @@ public final class AppModel {
         pendingOwnVaultAction = nil
         if isEmpty && pending == nil {
             // Nothing synced yet: show demo bookings so the UI can be judged.
-            AppDefaults.store.set(false, forKey: Self.realDataKey)
+            Self.rememberRealData(false)
             await hop.value
             await openDemoVaultAsync(emptyVaultFallback: true) { self.ownVault === v && self.vaultState == .unlocking }
             // locked meanwhile: the lock screen stays
@@ -2251,7 +2276,7 @@ public final class AppModel {
             }
         } else {
             await useOwnVaultAfterUnlock(v, hop: hop)
-            if vault === v, !demoActive { pending?() }
+            if vault === v, !demoActive, let pending { pending(); warnAboutDeveloperVault() }
         }
     }
 
@@ -2266,18 +2291,25 @@ public final class AppModel {
     /// (fresh install): the unlock / key creation comes first, and the empty vault is
     /// kept instead of falling back to the demo; `action` runs after it opened.
     /// `allowDemo`: the explicit demo bank may stay in the demo while no own vault exists.
-    func runInOwnVault(allowDemo: Bool = false, _ action: @escaping () -> Void) {
-        guard demoActive else { action(); return }
+    /// False: refused (`ownVaultRefusal`), `action` never runs.
+    @discardableResult
+    func runInOwnVault(allowDemo: Bool = false, _ action: @escaping () -> Void) -> Bool {
+        guard demoActive else { action(); return true }
         if let ov = ownVault {
             useVault(ov, demo: false)
             action()
+            warnAboutDeveloperVault()  // again: `action` may have shown a notice of its own
         } else if allowDemo {
             action()
+        } else if let refusal = Self.ownVaultRefusal {
+            showOwnVaultRefusal(refusal)
+            return false
         } else {
             pendingOwnVaultAction = action
             leaveMainView(to: .locked)
             if let request = requestOwnVaultUnlock { request() } else { unlock() }
         }
+        return true
     }
 
     /// Merges the other devices' snapshots and writes this device's one.
@@ -2303,7 +2335,9 @@ public final class AppModel {
             keyAdoption = .failed(describe(error)); return
         }
         guard let v = ownVault else {
-            if demoActive {
+            if let refusal = Self.ownVaultRefusal {
+                keyAdoption = .failed(refusal)
+            } else if demoActive {
                 // Fresh install showing the demo: open (create) the own, empty vault first, then adopt.
                 keyAdoption = .working
                 pendingOwnVaultAction = { [weak self] in
@@ -2647,7 +2681,7 @@ public final class AppModel {
         resetNavigationHistory()
         vault = v
         demoActive = false
-        AppDefaults.store.set(true, forKey: Self.realDataKey)
+        Self.rememberRealData(true)
         logoCache = [:]; institutionLogoCache = [:]
         // nothing of the vault shown before (demo) may appear under the new one
         page = nil; bookings = []; history = []; historyCreditSnapshot = nil; categoryOtherCurrencies = []; listBalances = ListBalances()
@@ -2701,7 +2735,7 @@ public final class AppModel {
         // The accounts loaded so far are the previous vault's (demo ↔ own): a waiting link
         // waits for this vault's (`applyAccountGroups`).
         accountsLoaded = false
-        if !demo { AppDefaults.store.set(true, forKey: Self.realDataKey) }
+        if !demo { Self.rememberRealData(true) }
         vaultState = .open
         selectedBookingID = nil
         selectAllAccountsForReloadAll()
@@ -2709,6 +2743,7 @@ public final class AppModel {
         reloadAll()
         selectedBookingID = bookings.first?.id
         if demo { stopAutoSync() } else { startAutoSync() }
+        if !demo { warnAboutDeveloperVault() }
         if !demo { reconcileEnableBankingKey() }
         if !demo { writeSuggestionEvalIfAsked() }
         // portal sessions of logins deleted while locked or not yet removed (#3001)
@@ -2737,6 +2772,8 @@ public final class AppModel {
     func showOwnVault() {
         if let ov = ownVault {
             useVault(ov, demo: false)
+        } else if let refusal = Self.ownVaultRefusal {
+            showOwnVaultRefusal(refusal)
         } else {
             leaveMainView(to: .locked)
             unlock()
@@ -2750,10 +2787,15 @@ public final class AppModel {
 
     nonisolated private static let realDataKey = "girocrab.hasRealData"
 
+    /// The stored answer is about the user's own vault, not about a throw-away run's.
+    private static func rememberRealData(_ holds: Bool) {
+        if !VaultKeyManager.isThrowAwayRun { AppDefaults.store.set(holds, forKey: realDataKey) }
+    }
+
     /// Real data may exist in the (encrypted, hence unreadable while locked) vault.
     /// Without a stored answer, an existing vault file counts as real data.
     nonisolated static var vaultMayHoldRealData: Bool {
-        if let v = AppDefaults.store.object(forKey: realDataKey) as? Bool { return v }
+        if !VaultKeyManager.isThrowAwayRun, let v = AppDefaults.store.object(forKey: realDataKey) as? Bool { return v }
         return FileManager.default.fileExists(atPath: vaultURL.path)
     }
 

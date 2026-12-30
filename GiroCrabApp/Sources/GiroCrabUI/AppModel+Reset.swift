@@ -45,7 +45,7 @@ extension AppModel {
         }
         vaultKeyChanged()
         #if os(macOS)
-        ViewSets().startSimple()
+        if !VaultKeyManager.isThrowAwayRun { ViewSets().startSimple() }
         prepareViewSets()
         #endif
         demoDismissedLock = false

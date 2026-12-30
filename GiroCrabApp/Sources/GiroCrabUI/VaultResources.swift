@@ -38,12 +38,11 @@ struct VaultResources {
         let bypass = VaultKeyManager.keychainBypassed
         return VaultResources(
             vaultURL: AppModel.vaultURL,
-            extraPaths: [
-                AppModel.vaultURL.deletingLastPathComponent().appendingPathComponent("tresor.key"),
-                AppModel.quickLookDirectory,
-            ],
+            extraPaths: (bypass ? [] : [AppModel.vaultURL.deletingLastPathComponent().appendingPathComponent("tresor.key")])
+                + [AppModel.quickLookDirectory],
             clearAppLog: { AppLog.clearShared() },
             clearSettings: {
+                if VaultKeyManager.isThrowAwayRun { return } // those of the installed app
                 CloudSyncManager.shared.resetForAppReset()
                 if let id = Bundle.main.bundleIdentifier {
                     AppDefaults.store.removePersistentDomain(forName: id)
