@@ -386,8 +386,8 @@ fn english(de: &str) -> Option<&'static str> {
         }
         "Web-Login mit SMS- oder App-Freigabe" => "Web login with SMS or app approval",
         "Advanzia-Benutzername" => "Advanzia username",
-        "Inoffizielle Web-Schnittstelle: Kreditkartenumsätze (mein.advanzia.com) oder Tagesgeldkonto (mein.advanziakonto.com). Beim Hinzufügen das Portal wählen. SMS-Code im Bankfenster eingeben oder in der Advanzia-App bestätigen. Getrennte Sitzungen für verschiedene Logins. Die Nutzung kann gegen Nutzungsbedingungen verstoßen." => {
-            "Unofficial web interface: card transactions (mein.advanzia.com) or overnight savings account (mein.advanziakonto.com). Choose the portal when adding. Enter the SMS code in the bank window or approve in the Advanzia app. Separate sessions for different logins. Use may violate terms of service."
+        "Inoffizielle Web-Schnittstelle: Kreditkartenumsätze (mein.advanzia.com, mein.gebuhrenfrei.com) oder Tagesgeldkonto (mein.advanziakonto.com). Beim Hinzufügen das Portal wählen. SMS-Code im Bankfenster eingeben oder in der Advanzia-App bestätigen. Getrennte Sitzungen für verschiedene Logins. Die Nutzung kann gegen Nutzungsbedingungen verstoßen." => {
+            "Unofficial web interface: card transactions (mein.advanzia.com, mein.gebuhrenfrei.com) or overnight savings account (mein.advanziakonto.com). Choose the portal when adding. Enter the SMS code in the bank window or approve in the Advanzia app. Separate sessions for different logins. Use may violate terms of service."
         }
         "Bitte bei Advanzia im Bankfenster anmelden und die gewählte Freigabe bestätigen." => {
             "Please sign in to Advanzia in the bank window and confirm the chosen approval method."
@@ -1413,6 +1413,9 @@ fn english(de: &str) -> Option<&'static str> {
         "Anmeldename oder PIN wurden abgelehnt. Bei manchen Banken ist die PIN das Kennwort des Online-Bankings (z. B. Deutsche Bank: Kennwort der Deutsche Bank ID). Bitte prüfen, bevor Sie es erneut versuchen: Nach mehreren Fehlversuchen sperrt die Bank den Zugang." => {
             "Login name or PIN was refused. At some banks the PIN is the online banking password (e.g. Deutsche Bank: the password of the Deutsche Bank ID). Please check before trying again: after several failed attempts the bank locks the access."
         }
+        "Anmeldename, Kunden-ID oder PIN wurden abgelehnt. Manche Banken vergeben neben dem Anmeldenamen eine eigene Kunden-ID. Bitte prüfen, bevor Sie es erneut versuchen: Nach mehreren Fehlversuchen sperrt die Bank den Zugang." => {
+            "Login name, customer ID or PIN was refused. Some banks issue a customer ID of its own in addition to the login name. Please check before trying again: after several failed attempts the bank locks the access."
+        }
         "Die Bank meldet Ihren Zugang als vorläufig gesperrt. Heben Sie die PIN-Sperre im Online-Banking oder in der App Ihrer Bank auf (oder wenden Sie sich an die Bank) und rufen Sie danach erneut ab." => {
             "The bank reports your access as temporarily locked. Lift the PIN lock in your bank's online banking or app (or contact the bank), then fetch again."
         }
@@ -1424,6 +1427,12 @@ fn english(de: &str) -> Option<&'static str> {
         }
         "{0}: Ein Teil der gelieferten Umsätze war nicht lesbar. Es können Buchungen fehlen." => {
             "{0}: some of the transactions delivered could not be read. Bookings may be missing."
+        }
+        "{0}: Die Bank hat Umsätze erst ab dem {1} geliefert, angefragt war ab dem {2}." => {
+            "{0}: the bank delivered transactions only from {1} on, requested were those from {2}."
+        }
+        "{0}: Die Bank hat für den Zeitraum ab dem {1} keine Umsätze geliefert." => {
+            "{0}: the bank delivered no transactions for the period from {1} on."
         }
         "{0}: Die Bank hat den angeforderten Zeitraum abgelehnt. Abgerufen wurden nur die Umsätze ab dem {1}, ältere fehlen." => {
             "{0}: the bank refused the requested period. Only transactions from {1} on were fetched, older ones are missing."
@@ -1527,8 +1536,11 @@ fn english(de: &str) -> Option<&'static str> {
         "Der Betrag überschreitet das Limit des Kontos." => {
             "The amount exceeds the account limit."
         }
-        "Das Konto lässt diese Überweisung nicht zu." => {
-            "The account doesn’t allow this transfer."
+        "Die Bank meldet eine Doppeleinreichung; der Auftrag liegt ihr vielleicht schon vor." => {
+            "The bank reports a duplicate; it may already have the order."
+        }
+        "Die Bank meldet einen Fehler zum Auftrag. Nach der Freigabe kann er trotzdem schon ausgeführt sein." => {
+            "The bank reports an error for the order. After the approval it may still have been carried out."
         }
         "Das Konto ist für Überweisungen gesperrt." => "The account is blocked for transfers.",
         "PIN oder Zugangsdaten wurden abgelehnt." => "PIN or login details were rejected.",
@@ -1809,6 +1821,10 @@ fn english(de: &str) -> Option<&'static str> {
         "Automatischer PSD2-Abruf (Stunden)" => "Automatic PSD2 sync (hours)",
         "Solange GiroCrab läuft, werden PSD2-Bankzugänge (Enable Banking) alle N Stunden ohne TAN abgerufen, solange die Zustimmung gilt. Banken erlauben meist nur 4 Abrufe pro Tag. 0 = aus." => {
             "While GiroCrab is running, PSD2 bank connections (Enable Banking) are synced every N hours without a TAN as long as the consent is valid. Banks usually allow only 4 syncs per day. 0 = off."
+        }
+        "Konten ohne Zugriff, nicht abgerufen: {0}" => "Accounts without access, not fetched: {0}",
+        "Konto ohne Zugriff: Zugang neu verbinden und das Konto bei der Bank auswählen. Bietet die Bank es dort nicht an, ist es so nicht abrufbar; archiviert wird es nicht mehr gemeldet." => {
+            "Account without access: reconnect the login and select the account at the bank. If the bank does not offer it there, it cannot be fetched this way; once archived, it is no longer reported."
         }
         "PSD2-Zustimmung abgelaufen oder widerrufen – bitte die Verbindung neu verbinden" => {
             "PSD2 consent expired or revoked – please reconnect"
@@ -2498,6 +2514,10 @@ fn english(de: &str) -> Option<&'static str> {
         "Das Passwort für die Sicherung muss mindestens 8 Zeichen lang sein." => {
             "The backup password must be at least 8 characters long."
         }
+        // ------------------------------------------------------------ vault/free_space.rs
+        "Dieser Dateiname ist für GiroCrab reserviert. Bitte einen anderen wählen." => {
+            "This file name is reserved for GiroCrab. Please choose another one."
+        }
         // ------------------------------------------------------------ importers/moneymoney_import.rs
         "Keine Kopfzeile (Datum/Buchungstag und Betrag) gefunden." => {
             "No header row (date/booking date and amount) found."
@@ -2817,6 +2837,9 @@ fn english(de: &str) -> Option<&'static str> {
         "Ungültiger Zeitraum." => "Invalid period.",
         "Das Budget muss größer als 0 sein." => "The budget must be greater than 0.",
         "Kategorie {0}" => "Category {0}",
+        "Die Aufteilung wurde inzwischen geändert. Es wurde nichts gespeichert." => {
+            "The split has changed in the meantime. Nothing was saved."
+        }
         "Eine Splitbuchung braucht mindestens zwei Teilbeträge ungleich 0." => {
             "A split booking needs at least two non-zero parts."
         }
@@ -3263,8 +3286,29 @@ fn english(de: &str) -> Option<&'static str> {
             "bunq accepted the cancellation, but the status is not confirmed yet."
         }
         "Die Überweisung wurde bereits ausgeführt." => "The transfer has already been executed.",
+        "Der Status eines Mandats hat sich geändert. Bitte die Auswahl prüfen." => {
+            "The status of a mandate has changed. Please check your selection."
+        }
+        "Die Bank kann den Einzug trotzdem angenommen haben. Bitte dort prüfen, bevor Sie ihn erneut einreichen." => {
+            "The bank may have accepted the collection anyway. Please check there before you submit it again."
+        }
+        "GiroCrab konnte sich diesen Einzug nicht merken: „Einzug vorbereiten“ warnt vor diesen Mandaten nicht." => {
+            "GiroCrab could not remember this collection: preparing the next one will not warn about these mandates."
+        }
+        "Die Bank hat den Einzug bereits angenommen." => {
+            "The bank has already accepted the collection."
+        }
+        "Der Einzug kann bei der Bank schon freigegeben sein." => {
+            "The collection may already have been approved at the bank."
+        }
         "Ob die Überweisung ausgeführt wurde, ist unklar." => {
             "It is unclear whether the transfer was executed."
+        }
+        "Die Bank hat den Auftrag nicht eindeutig bestätigt." => {
+            "The bank did not clearly confirm the order."
+        }
+        "Ob die Bank den Auftrag verarbeitet hat, ist unklar." => {
+            "It is unclear whether the bank processed the order."
         }
         "bunq meldet den Status „{0}“." => "bunq reports the status \"{0}\".",
         "Das Quellkonto wurde bei bunq nicht gefunden." => {

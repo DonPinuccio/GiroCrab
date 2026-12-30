@@ -3,6 +3,12 @@ import GiroCrabCore
 @testable import GiroCrabUI
 
 final class AccountSelectionTests: XCTestCase {
+    /// A save that switches an account off hides the archived ones; later tests in this process expect them shown.
+    override func tearDown() {
+        AppDefaults.store.removeObject(forKey: "sidebar.showArchived")
+        super.tearDown()
+    }
+
     private func choice(_ ref: String, enabled: Bool, pending: Bool = false) -> ConnectionAccountChoice {
         ConnectionAccountChoice(accountRef: ref, name: ref, number: "", owner: "", enabled: enabled, pending: pending, existingConnection: "")
     }
@@ -62,5 +68,16 @@ final class AccountSelectionTests: XCTestCase {
         draft.enabled.formSymmetricDifference([ref])
         let second = await draft.save(model: model, connectionId: id)
         XCTAssertTrue(second, draft.error ?? "")
+    }
+
+    @MainActor
+    func testASaveWithoutAStoredStateSaysSo() async throws {
+        let model = AppModel(options: LaunchOptions(arguments: ["--demo-seed"], environment: [:]))
+        let id = try XCTUnwrap(model.vault).seedDemoAccountSelection()
+        let draft = AccountSelectionDraft()
+        let saved = await draft.save(model: model, connectionId: id)
+        XCTAssertFalse(saved)
+        XCTAssertNotNil(draft.error)
+        XCTAssertFalse(draft.saving)
     }
 }

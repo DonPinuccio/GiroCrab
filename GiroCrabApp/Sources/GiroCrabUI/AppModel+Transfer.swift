@@ -111,11 +111,21 @@ extension AppModel {
         vault != nil && !transferFormAccounts.isEmpty && syncingConnectionID == nil && activeTransfer == nil && !orderEnding
     }
 
+    /// The form of an order is up, in any step. The collection form belongs to the page „Lastschriften“ (the others
+    /// to the window): on another page it waits, unseen, for the way back.
+    var showsOrderSheet: Bool {
+        showTransferSheet || showBatchSheet || showStandingSheet || (showCollectionSheet && mainColumn == .directDebits)
+    }
+
+    /// A new form may open: never over another one, it would empty the order on its review step. Nor while the form
+    /// changes its kind: neither sheet is up for a moment then.
+    var canOpenNewTransfer: Bool { canTransfer && !showsOrderSheet && !transferKindSwitching }
+
     /// "Neue Überweisung": an empty form, only the account is kept (#881). The
     /// sheet's own reopenings (bank error, declined instant, name check) keep
     /// the draft; they set `showTransferSheet` directly.
     func openTransfer() {
-        guard canTransfer else { return }
+        guard canOpenNewTransfer else { return }
         transferDraft = TransferDraft(accountID: transferDraft.accountID)
         presentTransfer()
     }
@@ -148,7 +158,7 @@ extension AppModel {
 
     /// Context menu: new transfer pre-filled from a booking.
     func openTransfer(from b: Booking) {
-        guard canTransfer else { return }
+        guard canOpenNewTransfer else { return }
         transferDraft = TransferDraft(accountID: transferDraft.accountID)
         transferDraft.name = b.counterparty.isEmpty ? b.merchantName : b.counterparty
         transferDraft.iban = TransferSheetView.groupedIBAN(b.counterpartyIban)
@@ -182,7 +192,7 @@ extension AppModel {
         // `vaultState`, not only `vault`: the lock-screen preview keeps the demo vault loaded.
         guard let payment = pendingPaymentLink, vault != nil, vaultState == .open, accountsLoaded,
               syncingConnectionID == nil, activeTransfer == nil, !orderEnding, transferCancelNotice == nil, !transferKindSwitching,
-              !showTransferSheet, !showBatchSheet, !showStandingSheet else { return }
+              !showsOrderSheet else { return }
         pendingPaymentLink = nil
         // The link names a recipient, and a savings account books only to own accounts:
         // without a checking account to send from, the link's recipient would be lost.
@@ -263,14 +273,14 @@ extension AppModel {
     /// - it shows `OrderStartWaitingLine` while `orderStartWaiting`;
     /// - its flag is in the condition of the overlay in `RootView`.
     func startOrder(approving shown: () -> Void = {}, _ action: @escaping @MainActor () -> Void) {
-        guard waitingOrderStart == nil, activeTransfer == nil, !orderEnding else { return }
+        guard !orderUsesBankDialog, !refusesOrder() else { return }
         // An order may have gone out and nobody has read it: iOS can drop that alert, and a sheet can cover it.
         // This click is told so here instead of sending; a later one sends.
         let now = uptime()
         if let notice = transferCancelNotice {
             transferCancelNotice = nil
             noticeToldAt = now
-            if showCollectionSheet { mandateError = notice.formMessage } else { transferError = notice.formMessage }
+            tellInOrderForm(notice.formMessage)
             return
         }
         // The rest of a double click, or a held Return: nobody has read the text yet. Each one waits anew.
@@ -286,8 +296,32 @@ extension AppModel {
             guard let click = waitingOrderStart, click.id == id else { return }
             waitingOrderStart = nil
             transferBusy = false  // `action` sets it again when the order goes out
+            if refusesOrder() { return }  // a fetch may have started during the wait
+            advanziaWorkflow?.showPrompt = false  // a failed one: it would come up before the order's TAN prompt
             click.action()
         }
+    }
+
+    /// No order beside a fetch: says so in the form, which stays filled. A warning already there stays too
+    /// (files of a collection that went out before this one).
+    private func refusesOrder() -> Bool {
+        guard fetchUsesBankDialog else { return false }
+        // After a rejected login it waits for the user without a time limit, behind this form: "danach" may never come.
+        let text = advanziaWorkflow?.usesBank == true
+            ? String(localized: "Der Advanzia-Abruf ist noch nicht fertig. Dieser Auftrag wurde nicht gesendet. Bitte das Formular schließen, den Abruf beenden oder abbrechen und den Auftrag dann erneut freigeben.")
+            : String(localized: "Gerade läuft ein Abruf. Dieser Auftrag wurde nicht gesendet. Bitte danach erneut freigeben.")
+        let shown = (collectionFormInFront ? mandateError : transferError) ?? ""
+        if !shown.contains(text) { tellInOrderForm(shown.isEmpty ? text : shown + " " + text) }
+        return true
+    }
+
+    /// `showCollectionSheet` alone can be true without a form on screen (its page was left): another form comes first.
+    private var collectionFormInFront: Bool {
+        showCollectionSheet && !showTransferSheet && !showBatchSheet && !showStandingSheet
+    }
+
+    private func tellInOrderForm(_ message: String) {
+        if collectionFormInFront { mandateError = message } else { transferError = message }
     }
 
     /// Ends a click still waiting in `startOrder`, dropping its order and PIN at once. Call it from whatever
@@ -355,12 +389,12 @@ extension AppModel {
             activeChallenge = nil
             payeeCheck = PendingPayeeCheck(connection: connection, check: check)
         case .needsChallenge(let c):
-            activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: false)
+            activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: false, forOrder: true)
             activeChallenge?.orderApproval = activeTransfer?.awaitsOrderApproval() == true
             if c.kind == .decoupledPush || c.kind == .progress { schedulePoll(connection: connection, interval: c.pollIntervalSeconds) }
         case .stillWaiting(let c):
             if activeChallenge == nil {
-                activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: true)
+                activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: true, forOrder: true)
             } else {
                 activeChallenge?.waiting = true
                 activeChallenge?.busy = false
@@ -496,6 +530,7 @@ extension AppModel {
         payeeCheck = nil
         transferBusy = false
         transferError = nil
+        let unsentFiles = (debitRun?.remaining.count ?? 0) > 1
         debitRun = nil
         batchDraft.pin = ""
         standingDraft.pin = ""
@@ -508,6 +543,12 @@ extension AppModel {
             } else {
                 dropOrderForm()
                 showUnconfirmedCancel(session, outcome, ranIn: ranIn)
+                if activeTransferIsDebit {
+                    transferCancelNotice?.debit = true
+                    transferCancelNotice?.unsentFiles = unsentFiles
+                    transferCancelNotice?.session = nil  // asked again, the core knows no more
+                    if case .cancellationFailed = outcome {} else { mandateError = UnconfirmedTransferCancel.debitUnclear }
+                }
             }
             activeTransferIsDebit = false
             activeTransferIsBatch = false
@@ -527,8 +568,7 @@ extension AppModel {
     private func reopenOrderForm(message: String, bankName: String?) {
         if activeTransferIsDebit {
             mandateError = message
-            showCollectionSheet = true
-            mandatesVersion += 1
+            reopenCollection()
             return
         }
         transferError = message
@@ -547,7 +587,6 @@ extension AppModel {
     private func dropOrderForm() {
         if activeTransferIsDebit {
             collectionFiles = []
-            mandateError = String(localized: "Ob die Bank den Einzug angenommen hat, ist unklar. Bitte erst im Online-Banking prüfen und die Einzüge nicht erneut einreichen, bevor das geklärt ist.")
             mandatesVersion += 1
         } else if activeTransferIsBatch {
             resetBatchDraft()

@@ -170,12 +170,20 @@ impl ConnectorKind {
             ConnectorKind::Ethereum => "ethereum",
         }
     }
+    /// Connector key of an Advanzia login at mein.gebuhrenfrei.com. Its own key keeps it
+    /// apart from a mein.advanzia.com login with the same user name (setup, deduplication,
+    /// device merge), and versions that do not know the portal ignore the login instead
+    /// of opening the other bank site for it.
+    pub const ADVANZIA_GEBUHRENFREI: &'static str = "advanzia:gebuhrenfrei";
     pub fn from_str(s: &str) -> Option<Self> {
         if let Some(k) = Self::all().into_iter().find(|k| k.as_str() == s) {
             return Some(k);
         }
         if Self::fints_blz(s).is_some() {
             return Some(ConnectorKind::FinTsGeneric);
+        }
+        if s == Self::ADVANZIA_GEBUHRENFREI {
+            return Some(ConnectorKind::Advanzia);
         }
         Self::enable_banking_target(s).map(|_| ConnectorKind::EnableBanking)
     }
@@ -1698,6 +1706,8 @@ pub struct SplitEditorState {
     pub parts: Vec<TransactionSplit>,
     pub tags_by_uuid: std::collections::HashMap<String, Vec<i64>>,
     pub common_tag_ids: Vec<i64>,
+    /// Opaque; pass it to `save_tagged_splits`. Empty while the booking has no parts.
+    pub split_state: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
