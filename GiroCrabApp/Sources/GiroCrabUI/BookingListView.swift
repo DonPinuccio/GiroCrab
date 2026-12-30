@@ -217,7 +217,14 @@ struct BookingStreamView: View {
             #endif
             // another account, group, period or view: back to the newest day; for a sidebar
             // selection or a period once its data is in (`AppModel.requestStreamTop`)
-            .onChange(of: model.streamTopRequest) { _, _ in proxy.scrollTo(Self.topID, anchor: .top) }
+            .onChange(of: model.streamTopRequest) { old, new in
+                #if os(iOS)
+                // No anchor: a row on screen does not move, so ‹ › stay under the finger. One out of sight comes to
+                // the nearer edge; from below that is the bottom one, with the bookings still under it.
+                if new.selections == old.selections { return proxy.scrollTo(Self.filtersID) }
+                #endif
+                proxy.scrollTo(Self.topID, anchor: .top)
+            }
             .onChange(of: model.streamEndRequest) { _, _ in proxy.scrollTo(Self.endID, anchor: .bottom) }
             .onChange(of: model.scope) { _, _ in scrollToTop(proxy) }
             .onChange(of: model.scrollToDay) { _, jump in
@@ -355,7 +362,7 @@ struct BookingStreamView: View {
             }
             if !emptyVault {
                 StreamHeaderCard(part: .diagram)
-                StreamHeaderCard(part: .filters)
+                StreamHeaderCard(part: .filters).id(Self.filtersID)
             }
         }
         .padding(.trailing, scrollerInset)
@@ -371,6 +378,7 @@ struct BookingStreamView: View {
     @State private var scrollPhase: ScrollPhase = .idle
 
     private static let topID = "stream-top"
+    private static let filtersID = "stream-filters"
     private static let endID = "stream-end"
 
 

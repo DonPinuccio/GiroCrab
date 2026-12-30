@@ -366,12 +366,14 @@ public final class AppModel {
     var untrackedSidebarSelection: SidebarItem? { _sidebarSelection }
     /// Bumped when the booking stream should scroll back to its top for a new selection
     /// (`requestStreamTop`).
-    var streamTopRequest = 0
+    var streamTopRequest = StreamTopRequest()
     /// Bumped when the booking stream should scroll to its end: the rest of the list arrived
     /// after a jump to the end (`loadRestOfStream`, #2372).
     var streamEndRequest = 0
     /// A background selection load still has to bring the stream to the top when it publishes.
     @ObservationIgnored var streamTopPending = false
+    /// Whether the waiting request is for a new period only (`StreamTopRequest.selections`).
+    @ObservationIgnored var streamTopKeepsFilters = false
     /// Set while a vault is adopted: `reloadAll()` follows at once, so the selection's own
     /// reload (the same queries again, on the main thread) is skipped.
     @ObservationIgnored var resetsSelectionBeforeReloadAll = false
@@ -420,7 +422,7 @@ public final class AppModel {
     }
     var period: Period = .all {
         didSet {
-            if oldValue != period { requestStreamTop(); dropMultiSelection() }
+            if oldValue != period { requestStreamTop(keepsFilters: true); dropMultiSelection() }
             guard !suspendsPeriodReload else { return }
             persistCategorySet()
             periodDidChange()
