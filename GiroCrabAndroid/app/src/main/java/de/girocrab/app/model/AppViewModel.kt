@@ -386,6 +386,11 @@ data class AppUiState(
     val depotHistoryScopeKey: String? = null,
     /** Währung der geladenen Depot-Historie (EUR bei Aggregaten gemischter Währungen). */
     val depotHistoryCurrency: String = "EUR",
+    /** 4.7: crypto positions loaded from the core's crypto accounts. */
+    val cryptoPositions: List<CryptoPositionRow> = emptyList(),
+    val cryptoLoading: Boolean = false,
+    val cryptoRefreshing: Boolean = false,
+    val cryptoError: String? = null,
     /** What the last `apply_rule` from the editor changed; null until one ran. */
     val ruleApplied: Int? = null,
     /** Why that apply left matching bookings alone ("3 gesplittet, …", #2376); null = nothing or not asked. */
@@ -868,6 +873,8 @@ class AppViewModel(
     @Volatile private var merchantHistoryGen = 0
     /** #3927: Zählt die Depotverlauf-Reads; eine späte Antwort gehört nicht in den neuen Tresor. */
     @Volatile private var depotHistoryGen = 0
+    @Volatile private var cryptoPositionsGen = 0
+    @Volatile private var cryptoRefreshGen = 0
     /** 4.1a: Generation der Dokumentliste; ein älterer Filter darf keinen neueren Stand überschreiben. */
     @Volatile private var documentsGen = 0
     /** 4.1a: zuletzt angeforderter Filter, mit dem auch nach einem Write neu gelesen wird. */
@@ -1022,6 +1029,7 @@ class AppViewModel(
             // Eine laufende Händler-Historie gehört zur vorherigen Buchung/Tresor.
             ++merchantHistoryGen
             ++depotHistoryGen
+            ++cryptoRefreshGen
             // 4.8b: dasselbe für das Händler-Logo.
             invalidateMerchantLogoLocked()
             // Ein anderer Tresor heißt: der alte Abruf gehört niemandem mehr (#2660 review). Ohne
@@ -1075,6 +1083,10 @@ class AppViewModel(
                     documentConnectionAccountIds = if (sameHandle) it.documentConnectionAccountIds else emptyList(),
                     documentConnectionAccountIdsFor = if (sameHandle) it.documentConnectionAccountIdsFor else null,
                     documentsLoadedGen = if (sameHandle) it.documentsLoadedGen else 0,
+                    cryptoPositions = if (sameHandle) it.cryptoPositions else emptyList(),
+                    cryptoLoading = if (sameHandle) it.cryptoLoading else false,
+                    cryptoRefreshing = if (sameHandle) it.cryptoRefreshing else false,
+                    cryptoError = if (sameHandle) it.cryptoError else null,
                     // Ein anderer Tresor-Handle beginnt mit einem leeren Beleg-Abzeichen.
                     unseenDocuments = if (sameHandle) it.unseenDocuments else 0,
                     backgroundLocked = locked || it.backgroundLocked,
@@ -1450,6 +1462,7 @@ class AppViewModel(
                 ++streamTotalsGen
                 ++merchantHistoryGen
                 ++depotHistoryGen
+                ++cryptoRefreshGen
                 ++documentsGen
                 clearPreviewFilesLocked()
                 ++splitShownGen
@@ -1512,6 +1525,10 @@ class AppViewModel(
                     merchantHistory = null,
                     merchantLogo = null,
                     depotHistory = emptyList(),
+                    cryptoPositions = emptyList(),
+                    cryptoLoading = false,
+                    cryptoRefreshing = false,
+                    cryptoError = null,
                     splitShownCents = null,
                     categorySuggestions = demoSuggestions,
                     scope = Scope.All, filter = BookingFilter(), search = "", searchAppliedCategoryId = null, error = null,
@@ -4010,6 +4027,134 @@ class AppViewModel(
             }
         }
         if (changed && days != null) loadDepotHistory()
+    }
+
+    /** 4.7: loads all crypto positions from the core's crypto accounts. */
+    fun loadCryptoPositions() {
+        val vault = ownVault?.takeIf { _state.value.vaultState == VaultState.Own }
+        val gen = synchronized(recipientLock) {
+            ++cryptoPositionsGen
+            cryptoPositionsGen
+        }
+        if (vault == null) {
+            _state.update { it.copy(cryptoPositions = emptyList(), cryptoLoading = false, cryptoError = null) }
+            return
+        }
+        _state.update { it.copy(cryptoLoading = true, cryptoError = null) }
+        lastWrite = viewModelScope.launch(ioDispatcher) {
+            val outcome = runCatching {
+                vault.listCryptoAccountIds().flatMap { vault.listCryptoPositions(it) }
+            }
+            synchronized(recipientLock) {
+                if (cleared || gen != cryptoPositionsGen || ownVault !== vault ||
+                    _state.value.vaultState != VaultState.Own
+                ) {
+                    return@launch
+                }
+                outcome.fold(
+                    onSuccess = { rows ->
+                        _state.update { it.copy(cryptoPositions = rows, cryptoLoading = false) }
+                    },
+                    onFailure = { e ->
+                        _state.update {
+                            it.copy(
+                                cryptoPositions = emptyList(),
+                                cryptoLoading = false,
+                                cryptoError = errorText("Krypto-Positionen", e),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    /** 4.7: creates or updates a crypto position, creating a crypto account if needed. */
+    fun saveCryptoPosition(
+        initial: CryptoPositionRow?,
+        symbol: String,
+        quantity: Double,
+        purchasePriceEur: Double?,
+    ) {
+        val cleanSymbol = symbol.trim().uppercase()
+        if (cleanSymbol.isEmpty() || quantity <= 0.0) {
+            _state.update { it.copy(error = "Krypto-Position braucht Symbol und Menge größer 0.") }
+            return
+        }
+        writeThrough(
+            "Krypto-Position speichern",
+            { it },
+            onResult = { if (it) loadCryptoPositions() },
+        ) { v ->
+            val accountId = initial?.accountId?.toLongOrNull()
+                ?: v.listCryptoAccountIds().firstOrNull()
+                ?: v.createCryptoAccount("Krypto")
+            v.saveCryptoPosition(accountId, initial?.symbol, cleanSymbol, quantity, purchasePriceEur)
+        }
+    }
+
+    /** 4.7: deletes one crypto position from its crypto account. */
+    fun deleteCryptoPosition(position: CryptoPositionRow) {
+        val accountId = position.accountId.toLongOrNull() ?: return
+        writeThrough(
+            "Krypto-Position löschen",
+            { it },
+            onResult = { if (it) loadCryptoPositions() },
+        ) { v -> v.deleteCryptoPosition(accountId, position.symbol) }
+    }
+
+    /** 4.7: refreshes crypto prices and reloads the positions afterwards. */
+    fun refreshCryptoPrices() {
+        val vault = ownVault?.takeIf { _state.value.vaultState == VaultState.Own } ?: return
+        val gen = synchronized(recipientLock) {
+            val g = ++cryptoRefreshGen
+            _state.update { it.copy(cryptoRefreshing = true) }
+            g
+        }
+        lastWrite = viewModelScope.launch(ioDispatcher) {
+            val outcome = runCatching { vault.refreshCryptoPrices() }
+            val refreshed = if (outcome.isSuccess) runCatching { vault.snapshot() }.getOrNull() else null
+            synchronized(recipientLock) {
+                if (refreshed != null && ownVault === vault) {
+                    ownSnapshot = refreshed
+                }
+                if (cleared || gen != cryptoRefreshGen || ownVault !== vault ||
+                    _state.value.vaultState != VaultState.Own
+                ) {
+                    return@launch
+                }
+                outcome.fold(
+                    onSuccess = { result ->
+                        val notice = when {
+                            result.error != null -> "Krypto-Kurse: ${result.error}"
+                            result.unknown.isNotEmpty() -> {
+                                val unknown = result.unknown.joinToString(", ")
+                                "${result.updated} Krypto-Kurse aktualisiert; unbekannt: $unknown"
+                            }
+                            else -> "${result.updated} Krypto-Kurse aktualisiert."
+                        }
+                        _state.update {
+                            it.copy(
+                                cryptoRefreshing = false,
+                                notice = notice,
+                                data = refreshed ?: it.data,
+                            )
+                        }
+                    },
+                    onFailure = { e ->
+                        _state.update {
+                            it.copy(
+                                cryptoRefreshing = false,
+                                notice = errorText("Krypto-Kurse", e),
+                            )
+                        }
+                    },
+                )
+            }
+            if (!cleared && ownVault === vault && _state.value.vaultState == VaultState.Own) {
+                loadCryptoPositions()
+            }
+        }
     }
 
     /**
