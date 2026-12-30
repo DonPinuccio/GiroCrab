@@ -553,8 +553,9 @@ impl Vault {
                     // a withdrawn order may come back with this import, then with today's total
                     if old != b.cents {
                         tx.execute(
-                            "UPDATE transactions SET amount_cents = ?1, amount_ms = ?3 WHERE id = ?2",
-                            rusqlite::params![b.cents, id, crate::dates::now_ms().max(amount_ms + 1)],
+                            "UPDATE transactions SET amount_cents = ?1,
+                                    amount_ms = next_version_stamp(amount_ms) WHERE id = ?2",
+                            rusqlite::params![b.cents, id],
                         )?;
                     }
                     b.id = external_id;
