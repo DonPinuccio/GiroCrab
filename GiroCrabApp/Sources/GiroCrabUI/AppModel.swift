@@ -1277,6 +1277,8 @@ public final class AppModel {
     @ObservationIgnored var waitingOrderStart: (id: UUID, action: @MainActor () -> Void)?
     /// Fetches waiting for the banking policy (`startFetch`).
     @ObservationIgnored var fetchesStarting = 0
+    /// Cancelled ones outside a run that may still store what the bank sent (`cancelSync`).
+    @ObservationIgnored var fetchesEnding = 0
     /// A fetch and an order share one bank dialog (`activeChallenge`, `pollTask`), so only one of them runs.
     /// `startOrder` asks the first, `refusesFetch` the second: every start goes through one of the two.
     /// Advanzia has a dialog of its own; it counts all the same.
@@ -1774,6 +1776,8 @@ public final class AppModel {
     /// Bumped by „Abbrechen“ in the paste sheet: a folder check still running
     /// for an earlier attempt sets nothing afterwards (#1503).
     @ObservationIgnored private var keyAdoptionAttempt = 0
+    /// Also dropped ones that still hold a vault file: the reset waits for them.
+    @ObservationIgnored private(set) var keyAdoptionsRunning = 0
 
     // MARK: - Vault lifecycle
 
@@ -2085,9 +2089,18 @@ public final class AppModel {
     /// In-flight backup/restore task holding an `ownVault` reference, awaited before
     /// `unlock()` opens the vault file again so the exclusive lock is released first.
     @ObservationIgnored private var pendingBackupTask: Task<Void, Never>?
+    var hasBackupWork: Bool { pendingBackupTask != nil }
     @ObservationIgnored private var pendingBackupID = 0
+    /// The vault just locked whose file is being made smaller (`freeUnusedSpace`).
+    @ObservationIgnored weak var freeingVault: Vault?
 
     func trackBackupWork<T: Sendable>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        try await startBackupWork(body).value.get()
+    }
+
+    /// `trackBackupWork` without waiting: `unlock()` knows of the work as soon as this returns.
+    @discardableResult
+    func startBackupWork<T: Sendable>(_ body: @escaping @MainActor () async throws -> T) -> Task<Result<T, Error>, Never> {
         let previous = pendingBackupTask
         pendingBackupID &+= 1
         let id = pendingBackupID
@@ -2099,11 +2112,25 @@ public final class AppModel {
             return result
         }
         pendingBackupTask = Task { _ = await job.value }
-        return try await job.value.get()
+        return job
+    }
+
+    /// Waits until backup work has let go of the vault file. Making it smaller may go on for
+    /// `patience`, then it is broken off: the next lock tries again.
+    func waitForBackupWork(patience: Duration) async {
+        let impatient = Task { [weak self] in
+            try await Task.sleep(for: patience)
+            self?.freeingVault?.stopFreeingSpace()
+        }
+        while let work = pendingBackupTask { await work.value }
+        impatient.cancel()
+        // reads that queued up behind it let go of the vault, and with it the file, a moment later
+        for _ in 0..<300 where freeingVault != nil { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
     func unlock() {
-        guard vaultState != .unlocking else { return }
+        // a reset waits for the vault file before it deletes it: nothing may open it meanwhile
+        guard vaultState != .unlocking, !isResettingApp else { return }
         demoDismissedLock = false
         lockPreview = false
         vaultState = .unlocking
@@ -2112,7 +2139,7 @@ public final class AppModel {
                 // Wait for any lock-time cloud flush or backup/restore still holding the
                 // previous `Vault` handle before opening the locked file again.
                 await CloudSyncManager.shared.waitForPendingFlush()
-                while let backup = self.pendingBackupTask { await backup.value }
+                await self.waitForBackupWork(patience: .seconds(3))
                 // A new key only while no vault file exists: with a file, a missing
                 // key (e.g. iCloud Keychain not synced yet) is an error, never a
                 // fresh key that would shadow the real one.
@@ -2270,7 +2297,7 @@ public final class AppModel {
     /// Progress and failure are published in `keyAdoption`, so the sheet stays open
     /// and shows the reason instead of vanishing (#646).
     func adoptSyncKey(_ text: String) {
-        guard keyAdoption != .working else { return }
+        guard keyAdoption != .working, !isResettingApp else { return }
         let pasted: Data
         do { pasted = try VaultKeyManager.parseKey(text) } catch {
             keyAdoption = .failed(describe(error)); return
@@ -2294,7 +2321,10 @@ public final class AppModel {
             return
         }
         keyAdoption = .working
+        let attempt = keyAdoptionAttempt
+        keyAdoptionsRunning += 1
         Task {
+            defer { keyAdoptionsRunning -= 1 }
             do {
                 // Nil: an earlier try could not store the key of the open vault (`keyNotRestored`).
                 let current: Data?
@@ -2309,6 +2339,7 @@ public final class AppModel {
                 // the previous run's result behind (#1503): wait for it first.
                 await cloud.waitUntilIdle()
                 await cloud.sync(vault: v, remoteKey: pasted, mergeOnly: true)
+                guard attempt == self.keyAdoptionAttempt else { return }
                 if let e = cloud.lastError { self.keyAdoption = .failed(e); self.toast = e; return }
                 // Also with the device's own key (#1503): nothing found and nothing here
                 // means the other device syncs elsewhere, not „done“.
@@ -2393,7 +2424,9 @@ public final class AppModel {
         let storeKey = storeRecoveredKeyHandler
         // „Abbrechen“ bumps the counter: a dropped attempt never stores a key or opens the vault.
         let attempt = keyAdoptionAttempt
+        keyAdoptionsRunning += 1
         Task {
+            defer { keyAdoptionsRunning -= 1 }
             do {
                 let exists = ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0) > 0
                 if exists {
@@ -2746,7 +2779,9 @@ public final class AppModel {
         openDemoVault()
     }
 
-    func lock() {
+    /// `freeingSpace`: makes the file smaller afterwards (`freeUnusedSpace`). Not where someone is
+    /// likely to unlock again at once: that would have to wait.
+    func lock(freeingSpace: Bool = false) {
         guard holdsRealData else {
             // The file is just being opened: `openOwnVault` locks as soon as that is done.
             // While Touch ID still asks there is nothing to do: the vault stays closed without it.
@@ -2757,7 +2792,10 @@ public final class AppModel {
         if showTagManager { applyTagDraft() }
         demoDismissedLock = true
         let hadSchedule = hasScheduledBankSync
+        let idleVault = freeingSpace && activeSession == nil && fetchesEnding == 0 && !fetchUsesBankDialog && !orderUsesBankDialog
+            ? ownVault : nil
         releaseVaultState()
+        if let idleVault { freeUnusedSpace(of: idleVault) }
         scheduledBankSyncPaused = hadSchedule
         vaultState = .locked
     }

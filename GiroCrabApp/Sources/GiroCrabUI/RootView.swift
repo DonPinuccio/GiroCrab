@@ -290,7 +290,13 @@ struct AutoLockOnBackground: ViewModifier {
     let model: AppModel
     @Environment(\.scenePhase) private var phase
     @State private var backgroundedAt: Date?
-    private let timeout: TimeInterval = 60
+    static let timeout: TimeInterval = 60
+
+    /// Someone comes back to the app. They are about to unlock again, so the file is not made
+    /// smaller now (#4113): on iPhone and iPad only locking by hand does that.
+    static func cameBack(to model: AppModel, backgroundedAt: Date?, now: Date = Date()) {
+        if let backgroundedAt, now.timeIntervalSince(backgroundedAt) >= timeout { model.lock() }
+    }
 
     func body(content: Content) -> some View {
         #if os(iOS)
@@ -299,7 +305,7 @@ struct AutoLockOnBackground: ViewModifier {
             case .background:
                 backgroundedAt = Date()
             case .active:
-                if let t = backgroundedAt, Date().timeIntervalSince(t) >= timeout { model.lock() }
+                Self.cameBack(to: model, backgroundedAt: backgroundedAt)
                 backgroundedAt = nil
             default: break
             }
