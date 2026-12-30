@@ -104,9 +104,6 @@ extension AppModel {
         (transferAccounts + savingsTransferSources).contains { $0.id == accountID } && bankingGate(forAccount: accountID) == nil
     }
 
-    /// The form of one of the four kinds of order is on screen.
-    var orderFormShown: Bool { showTransferSheet || showBatchSheet || showStandingSheet || showCollectionSheet }
-
     var canTransfer: Bool {
         vault != nil && !transferFormAccounts.isEmpty && syncingConnectionID == nil && activeTransfer == nil && !orderEnding
     }
@@ -266,21 +263,22 @@ extension AppModel {
 
     /// Start of an order: the click waits here for the banking policy, busy and one at a time. `action`
     /// must hold copies of what was approved, never the model's drafts. `approving` reads what else may change
-    /// under the click: a change of it ends the click.
+    /// under the click: a change of it ends the click. `error` is where the form of this click shows its errors.
     /// The view of an order sheet owes this, which no test sees:
     /// - Back and whatever else leaves the approving step call `cancelOrderStart()`;
     /// - approve button and PIN field are `.disabled(model.transferBusy)`, the sheet `.interactiveDismissDisabled`;
     /// - it shows `OrderStartWaitingLine` while `orderStartWaiting`;
-    /// - its flag is in the condition of the overlay in `RootView`.
-    func startOrder(approving shown: () -> Void = {}, _ action: @escaping @MainActor () -> Void) {
-        guard !orderUsesBankDialog, !refusesOrder() else { return }
+    /// - its flag is in `showsOrderSheet`, which the overlay and the alert in `RootView` read.
+    func startOrder(errorIn error: ReferenceWritableKeyPath<AppModel, String?>, approving shown: () -> Void = {},
+                    _ action: @escaping @MainActor () -> Void) {
+        guard !orderUsesBankDialog, !refusesOrder(errorIn: error) else { return }
         // An order may have gone out and nobody has read it: iOS can drop that alert, and a sheet can cover it.
         // This click is told so here instead of sending; a later one sends.
         let now = uptime()
         if let notice = transferCancelNotice {
             transferCancelNotice = nil
             noticeToldAt = now
-            tellInOrderForm(notice.formMessage)
+            self[keyPath: error] = notice.formMessage
             return
         }
         // The rest of a double click, or a held Return: nobody has read the text yet. Each one waits anew.
@@ -296,7 +294,7 @@ extension AppModel {
             guard let click = waitingOrderStart, click.id == id else { return }
             waitingOrderStart = nil
             transferBusy = false  // `action` sets it again when the order goes out
-            if refusesOrder() { return }  // a fetch may have started during the wait
+            if refusesOrder(errorIn: error) { return }  // a fetch may have started during the wait
             advanziaWorkflow?.showPrompt = false  // a failed one: it would come up before the order's TAN prompt
             click.action()
         }
@@ -304,24 +302,15 @@ extension AppModel {
 
     /// No order beside a fetch: says so in the form, which stays filled. A warning already there stays too
     /// (files of a collection that went out before this one).
-    private func refusesOrder() -> Bool {
+    private func refusesOrder(errorIn error: ReferenceWritableKeyPath<AppModel, String?>) -> Bool {
         guard fetchUsesBankDialog else { return false }
         // After a rejected login it waits for the user without a time limit, behind this form: "danach" may never come.
         let text = advanziaWorkflow?.usesBank == true
             ? String(localized: "Der Advanzia-Abruf ist noch nicht fertig. Dieser Auftrag wurde nicht gesendet. Bitte das Formular schließen, den Abruf beenden oder abbrechen und den Auftrag dann erneut freigeben.")
             : String(localized: "Gerade läuft ein Abruf. Dieser Auftrag wurde nicht gesendet. Bitte danach erneut freigeben.")
-        let shown = (collectionFormInFront ? mandateError : transferError) ?? ""
-        if !shown.contains(text) { tellInOrderForm(shown.isEmpty ? text : shown + " " + text) }
+        let shown = self[keyPath: error] ?? ""
+        if !shown.contains(text) { self[keyPath: error] = shown.isEmpty ? text : shown + " " + text }
         return true
-    }
-
-    /// `showCollectionSheet` alone can be true without a form on screen (its page was left): another form comes first.
-    private var collectionFormInFront: Bool {
-        showCollectionSheet && !showTransferSheet && !showBatchSheet && !showStandingSheet
-    }
-
-    private func tellInOrderForm(_ message: String) {
-        if collectionFormInFront { mandateError = message } else { transferError = message }
     }
 
     /// Ends a click still waiting in `startOrder`, dropping its order and PIN at once. Call it from whatever
@@ -336,7 +325,7 @@ extension AppModel {
 
     func startTransfer() {
         let draft = transferDraft
-        startOrder { [self] in
+        startOrder(errorIn: \.transferError) { [self] in
             if let gate = bankingGate(forAccount: draft.accountID) {
                 transferError = gate.message
                 return
