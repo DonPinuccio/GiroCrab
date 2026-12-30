@@ -1019,6 +1019,31 @@ pub(crate) fn store_splits(
     Ok(())
 }
 
+/// Drops the parts of booking `id` that no longer add up to its amount after a merge changed it.
+/// No edit, so no stamp. Which part had which tags stays known (#3974).
+pub(crate) fn drop_unfit_parts(conn: &rusqlite::Connection, id: i64) -> Result<(), CoreError> {
+    let parts: Vec<String> = conn
+        .prepare_cached(
+            "SELECT uuid FROM transaction_splits WHERE transaction_id = ?1
+                AND (SELECT SUM(amount_cents) FROM transaction_splits WHERE transaction_id = ?1)
+                    != (SELECT amount_cents FROM transactions WHERE id = ?1)",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if parts.is_empty() {
+        return Ok(());
+    }
+    crate::tags::hide_entries(conn, id, &parts)?;
+    conn.execute(
+        "DELETE FROM transaction_splits WHERE transaction_id = ?1",
+        [id],
+    )?;
+    conn.execute("UPDATE transactions SET splits_ms = 0 WHERE id = ?1", [id])?;
+    crate::tags::normalize_part_tags(conn, Some(id))?;
+    enforce_split_rules_for(conn, id)?;
+    Ok(())
+}
+
 /// Gives the parts of booking `id` UUIDs derived from the booking's sync key and each part's
 /// content (category, amount, note, occurrence) with the recipe of the schema 39 backfill: an
 /// import that creates the same parts on two devices, or before and after the upgrade on
