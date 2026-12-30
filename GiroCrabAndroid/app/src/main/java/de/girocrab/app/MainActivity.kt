@@ -1149,6 +1149,7 @@ fun GiroCrabRoot(
                             onAddBank = { dialog = ManagementDialog.AddBank },
                             onDeleteBank = vm::deleteBankConnection,
                             onSaveBankEdit = vm::updateBankConnection,
+                            onSaveBankDocumentsFetch = vm::setBankDocumentsFetch,
                             onTanChoice = vm::openTanChoice,
                             onSaveTanChoice = vm::saveTanChoice,
                             onCloseTanChoice = vm::closeTanChoice,
