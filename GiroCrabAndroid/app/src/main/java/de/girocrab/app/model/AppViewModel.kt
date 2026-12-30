@@ -175,6 +175,8 @@ data class AppUiState(
     val scope: Scope = Scope.All,
     val search: String = "",
     val filter: BookingFilter = BookingFilter(),
+    /** Category that the current search text itself selected; cleared again when the text stops naming it. */
+    val searchAppliedCategoryId: String? = null,
     /** Ausdrücklich gewählte Buchungs-Ids der Mehrfachauswahl (Long-Press in der Liste). */
     val selectedBookingIds: Set<String> = emptySet(),
     val error: String? = null,
@@ -1061,7 +1063,7 @@ class AppViewModel(
             _state.update {
                 it.copy(
                     vaultState = VaultState.Own, vaultMayHoldRealData = true, loading = false,
-                    data = snapshot, scope = Scope.All, filter = BookingFilter(), search = "", error = null,
+                    data = snapshot, scope = Scope.All, filter = BookingFilter(), search = "", searchAppliedCategoryId = null, error = null,
                     selectedBookingIds = emptySet(),
                     currentVaultKey = vaultKey,
                     // Ein anderer Tresor-Handle beginnt mit leerem Belegzustand; entschlüsselte
@@ -1512,7 +1514,7 @@ class AppViewModel(
                     depotHistory = emptyList(),
                     splitShownCents = null,
                     categorySuggestions = demoSuggestions,
-                    scope = Scope.All, filter = BookingFilter(), search = "", error = null,
+                    scope = Scope.All, filter = BookingFilter(), search = "", searchAppliedCategoryId = null, error = null,
                     selectedBookingIds = emptySet(),
                     transferBusy = false, transferChallenge = null, transferPayee = null,
                     transferInstantDeclined = null, transferUnknown = null,
@@ -3013,22 +3015,51 @@ class AppViewModel(
     }
 
     fun setSearch(text: String) {
-        _state.update { it.copy(search = text, selectedBookingIds = emptySet()) }
+        val state = _state.value
+        val derived = SearchQueryParser.analyze(text, state.data.categories).categoryId
+        val applied = state.searchAppliedCategoryId
+        val userCategory = applied == null &&
+            (state.filter.categoryId != null || state.filter.uncategorizedOnly)
+        val nextCategory = when {
+            userCategory -> state.filter.categoryId
+            else -> derived
+        }
+        val nextApplied = if (!userCategory && nextCategory != null && nextCategory == derived) derived else null
+        _state.update { s ->
+            s.copy(
+                search = text,
+                filter = if (nextCategory != s.filter.categoryId) s.filter.copy(categoryId = nextCategory) else s.filter,
+                searchAppliedCategoryId = nextApplied,
+                selectedBookingIds = emptySet(),
+            )
+        }
         refreshSelectionKpi()
+        if (nextCategory != state.filter.categoryId) {
+            reloadFlowTotals()
+            reloadSplitShownCents()
+        }
     }
 
     fun setRecoveryKey(key: String?) = _state.update { it.copy(recoveryKey = key) }
 
     /** Wie iOS: selection_flow hängt an Konten und Zeitraum, nicht an der lokalen Suche. */
     fun setFilter(filter: BookingFilter) {
-        _state.update { it.copy(filter = filter, selectedBookingIds = emptySet()) }
+        _state.update { s ->
+            val categoryChanged = filter.categoryId != s.filter.categoryId ||
+                filter.uncategorizedOnly != s.filter.uncategorizedOnly
+            s.copy(
+                filter = filter,
+                searchAppliedCategoryId = if (categoryChanged) null else s.searchAppliedCategoryId,
+                selectedBookingIds = emptySet(),
+            )
+        }
         refreshSelectionKpi()
         reloadFlowTotals()
         reloadSplitShownCents()
     }
 
     fun resetFilter() {
-        _state.update { it.copy(filter = BookingFilter(), search = "", selectedBookingIds = emptySet()) }
+        _state.update { it.copy(filter = BookingFilter(), search = "", searchAppliedCategoryId = null, selectedBookingIds = emptySet()) }
         refreshSelectionKpi()
         reloadFlowTotals()
         reloadSplitShownCents()
@@ -4487,11 +4518,20 @@ class AppViewModel(
 
     // ---- Editing (categories, tags, notes, rules) ----
 
+    private fun reconcileSearchCategory(s: AppUiState): AppUiState {
+        val applied = s.searchAppliedCategoryId ?: return s
+        if (s.data.categories.any { it.id == applied }) return s
+        return s.copy(
+            filter = if (s.filter.categoryId == applied) s.filter.copy(categoryId = null) else s.filter,
+            searchAppliedCategoryId = null,
+        )
+    }
+
     private fun editData(f: (VaultSnapshot) -> VaultSnapshot) {
         _state.update { s ->
             val next = f(s.data)
             if (s.vaultState == VaultState.Own) ownSnapshot = next
-            s.copy(data = next)
+            reconcileSearchCategory(s.copy(data = next))
         }
         pruneSelection()
     }
@@ -4617,10 +4657,12 @@ class AppViewModel(
                             // own data must not land under the demo banner.
                             _state.update {
                                 if (it.vaultState == VaultState.Own) {
-                                    it.copy(
-                                        data = snapshot,
-                                        merchantLogo = null,
-                                        merchantSettingsRevision = it.merchantSettingsRevision + 1,
+                                    reconcileSearchCategory(
+                                        it.copy(
+                                            data = snapshot,
+                                            merchantLogo = null,
+                                            merchantSettingsRevision = it.merchantSettingsRevision + 1,
+                                        ),
                                     )
                                 } else it
                             }
@@ -9331,7 +9373,14 @@ class AppViewModel(
         fun filterBookings(s: AppUiState): List<Booking> {
             val ids = s.scopedAccountIds
             val f = s.filter
-            val q = s.search.trim()
+            val intent = SearchQueryParser.analyze(s.search, s.data.categories)
+            val keyword = if (intent.categoryId != null && f.categoryId != intent.categoryId) {
+                SearchQueryParser.literalSearchTerm(s.search)
+            } else {
+                intent.keyword
+            }
+            val q = keyword.trim()
+            val categoryId = f.categoryId
             return s.data.bookings.asSequence()
                 .filter { it.accountId in ids }
                 .filter { b ->
@@ -9344,21 +9393,24 @@ class AppViewModel(
                 .filter { f.minCents == null || kotlin.math.abs(it.amountCents) >= f.minCents }
                 .filter { f.maxCents == null || kotlin.math.abs(it.amountCents) <= f.maxCents }
                 .filter {
-                    f.categoryId == null || it.categoryId == f.categoryId ||
+                    categoryId == null || it.categoryId == categoryId ||
                         // Der Kern nullt die Kategorie der Buchung, sobald sie Splitteile hat
                         // (#3148); der Filter muss wie der Kern einen passenden Teil zählen lassen.
-                        it.splits.any { part -> part.categoryId == f.categoryId }
+                        it.splits.any { part -> part.categoryId == categoryId }
                 }
                 .filter { f.tagId == null || f.tagId in it.tagIds }
                 .filter { !f.uncategorizedOnly || it.categoryId == null }
                 .filter { f.from == null || !it.bookingDate.isBefore(f.from) }
                 .filter { f.to == null || !it.bookingDate.isAfter(f.to) }
                 .filter { b ->
-                    q.isEmpty() || listOf(
-                        b.counterparty, b.purpose, b.note, b.reference.orEmpty(),
-                        b.merchantName, b.bookingText,
+                    SearchQueryParser.matches(
+                        q,
+                        listOf(
+                            b.counterparty, b.purpose, b.note, b.reference.orEmpty(),
+                            b.merchantName, b.bookingText, b.paymentMethod, b.counterpartyIban,
+                            b.merchantDomain,
+                        ),
                     )
-                        .any { it.contains(q, ignoreCase = true) }
                 }
                 .map { b ->
                     // Der Kernwert der gefilterten Abfrage ersetzt den Snapshot-Wert, solange ein
