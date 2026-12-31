@@ -876,6 +876,10 @@ impl Vault {
             ));
             wh.push(format!("({clause})"));
         }
+        if let Some(account) = filter.opened_account {
+            args.push(Box::new(account));
+            wh.push(format!("t.account_id = ?{}", args.len()));
+        }
         // Category filters follow `planning::effective_sql`: a split booking belongs
         // to the categories of its parts (never to its own category).
         let cat_match: Option<String> = if filter.uncategorized_only {
@@ -887,17 +891,35 @@ impl Vault {
                 .copied()
                 .chain(filter.category_id)
                 .collect();
-            if filter.include_subcategories {
+            let mut below = Vec::new();
+            let mut is_in = |name: &str, picked: &[i64], subcategories: bool| {
+                // `VALUES` needs a row; `IN ()` matches nothing
+                if !subcategories || picked.is_empty() {
+                    return format!("IN ({})", sql_int_list(picked));
+                }
                 // UNION, not UNION ALL: a category picked next to its parent is there once
                 let picked: Vec<String> = picked.iter().map(|id| format!("({id})")).collect();
-                cte = format!(
-                    "WITH RECURSIVE sub(id) AS (VALUES {} UNION SELECT c.id FROM categories c JOIN sub ON c.parent_id = sub.id WHERE c.deleted_ms IS NULL) ",
+                below.push(format!(
+                    "{name}(id) AS (VALUES {} UNION SELECT c.id FROM categories c JOIN {name} ON c.parent_id = {name}.id WHERE c.deleted_ms IS NULL)",
                     picked.join(",")
-                );
-                Some("IN (SELECT id FROM sub)".into())
-            } else {
-                Some(format!("IN ({})", sql_int_list(&picked)))
+                ));
+                format!("IN (SELECT id FROM {name})")
+            };
+            let mut matches = Vec::new();
+            if !picked.is_empty() {
+                matches.push(is_in("sub", &picked, filter.include_subcategories));
             }
+            if let Some(from) = &filter.opened_in {
+                matches.push(is_in(
+                    "chosen",
+                    &from.category_ids,
+                    from.include_subcategories,
+                ));
+            }
+            if !below.is_empty() {
+                cte = format!("WITH RECURSIVE {} ", below.join(", "));
+            }
+            Some(matches.join(&format!(" AND {} ", entry_sql::CATEGORY)))
         } else {
             None
         };
@@ -1349,7 +1371,7 @@ impl Vault {
                 continue;
             }
             entries.retain(|e| {
-                if !keeps(filter, e.flow, &t.merchant.key) {
+                if !keeps_entry(filter, e.flow, e.share, &t.merchant.key) {
                     return false;
                 }
                 if let (Some(matches), Some(uuid)) = (matching.as_deref_mut(), e.part_uuid) {
@@ -1518,7 +1540,10 @@ pub(crate) fn write_manual_category(
 
 /// `filter` has parts SQL can't apply: they need each booking's flow or merchant.
 pub(crate) fn filters_by_class(filter: &BookingFilter) -> bool {
-    filter.scope != BookingScope::All || filter.merchant_key.is_some() || filter.uncategorized_only
+    filter.scope != BookingScope::All
+        || filter.merchant_key.is_some()
+        || filter.uncategorized_only
+        || filter.side.is_some()
 }
 
 /// Whether a booking of `flow` and `merchant` passes the parts of `filter` SQL
@@ -1548,6 +1573,12 @@ pub(crate) fn sql_int_list(values: &[i64]) -> String {
     values.join(",")
 }
 
+/// `keeps` for an entry whose counted `share` is known: only that tells expenses and income
+/// (`BookingFilter::side`) apart from sale proceeds and loan payouts.
+fn keeps_entry(filter: &BookingFilter, flow: FlowKind, share: i64, merchant: &str) -> bool {
+    keeps(filter, flow, merchant) && filter.side.is_none_or(|side| side.holds(flow, share))
+}
+
 /// The `booking_columns` SELECT of `where_sql` in list order, newest first.
 fn booking_select(cte: &str, where_sql: &str, share_sql: &str) -> String {
     format!(
@@ -1561,9 +1592,9 @@ fn narrows_by_tags(filter: &BookingFilter) -> bool {
     !filter.tag_ids.is_empty() || filter.untagged_only
 }
 
-/// Whether `filter` names one or several categories.
+/// Whether `filter` names one or several categories, also only those a group was opened in.
 fn narrows_by_category(filter: &BookingFilter) -> bool {
-    filter.category_id.is_some() || !filter.category_ids.is_empty()
+    filter.category_id.is_some() || !filter.category_ids.is_empty() || filter.opened_in.is_some()
 }
 
 /// Whether `filter` names a condition a part of a split booking must meet by itself
@@ -1847,8 +1878,8 @@ impl Vault {
     }
 
     /// The KPI tiles of the other currencies (#1049) for the same filter: what the page sums
-    /// leave out. Those are in EUR, for a single account in its own currency (`account_currency`).
-    /// Empty for a single loan; no scan when there is no booking in another currency.
+    /// leave out. Those are in EUR, for a single account or one `side` of it in its own currency.
+    /// Empty for a single loan without a `side`; no scan when there is no booking in another currency.
     /// In a totals context (#337) only the effective total set contributes.
     pub fn flow_other_currencies(
         &self,
@@ -1856,24 +1887,23 @@ impl Vault {
     ) -> Result<Vec<CurrencyFlow>, CoreError> {
         // one guard for both reads, so eligibility and bookings stay consistent
         let db = self.db()?;
-        let any = match (
-            account_currency(&db, &filter)?,
-            filter.account_ids.as_slice(),
-        ) {
-            (Some(own), [id, ..]) => db.query_row(
+        // the same effective set as the page sums (#337); what they leave out is added here
+        let scope = totals_set(&db, &filter)?;
+        let any = match (&scope.currency, filter.account_ids.as_slice()) {
+            (Some(own), [id, ..]) if filter.side.is_none() => db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM transactions WHERE account_id = ?1
                      AND deleted_ms IS NULL AND upper(currency) NOT IN ('', upper(?2)))",
                 params![id, own],
                 |r| r.get(0),
             )?,
+            // in the whole vault: a loan lists instalments booked on other accounts
+            (Some(only), _) => crate::planning::has_currencies_besides(&db, only)?,
             (None, [_]) => false,
-            _ => crate::planning::has_other_currencies(&db)?,
+            (None, _) => crate::planning::has_other_currencies(&db)?,
         };
         if !any {
             return Ok(Vec::new());
         }
-        // the same effective set as the EUR page sums (#337); what they leave out is added here
-        let scope = totals_set(&db, &filter)?;
         let mut per: std::collections::BTreeMap<String, SelectionFlow> = Default::default();
         self.visit_bookings(&db, &filter, |parts, t| {
             if scope.has(t.account_id) && !scope.counts_currency(&t.currency) {
@@ -1939,10 +1969,11 @@ impl Vault {
                 r.get::<_, String>(2)?,
             ))
         })?;
-        let scope = SumsScope::every_booking(sum_account_count(&filter.account_ids));
+        let scope =
+            SumsScope::every_booking(sum_account_count(&filter.account_ids)).of_side(db, filter)?;
         let mut out = Vec::new();
         // whether `filter` keeps the entry (part `None`: the whole booking) by its class
-        let kept = |id: i64, part: Option<&str>| -> bool {
+        let kept = |id: i64, part: Option<&str>, share: i64| -> bool {
             let Some(classes) = &classes else {
                 return true;
             };
@@ -1959,14 +1990,14 @@ impl Vault {
                     flow
                 }
             };
-            flow.is_some_and(|flow| keeps(filter, flow, &c.merchant))
+            flow.is_some_and(|flow| keeps_entry(filter, flow, share, &c.merchant))
         };
         for row in rows {
             let (id, share, currency) = row?;
             let other_currency =
                 (!scope.counts_currency(&currency)).then(|| currency.to_uppercase());
             if !split_ids.contains(&id) {
-                if kept(id, None) {
+                if kept(id, None, share) {
                     out.push(KeptEntry {
                         id,
                         part: String::new(),
@@ -1977,7 +2008,7 @@ impl Vault {
                 continue;
             }
             for p in split.get(&id).map(Vec::as_slice).unwrap_or_default() {
-                if kept(id, Some(&p.uuid)) {
+                if kept(id, Some(&p.uuid), p.share) {
                     out.push(KeptEntry {
                         id,
                         part: p.uuid.clone(),
@@ -1989,6 +2020,92 @@ impl Vault {
         }
         Ok(out)
     }
+
+    /// Calls `visit` with every entry `filter` keeps (as in [`Self::kept_entries`]) and what
+    /// grouping needs of it, from the class cache: no booking is read in full or enriched.
+    /// Entries of one booking follow each other; `limit`, `offset` and `cursor` do not apply.
+    pub(crate) fn visit_kept_entries(
+        &self,
+        db: &rusqlite::Connection,
+        filter: &BookingFilter,
+        mut visit: impl FnMut(GroupedEntry<'_>),
+    ) -> Result<(), CoreError> {
+        let filter = &BookingFilter {
+            limit: 0,
+            offset: 0,
+            cursor: None,
+            ..filter.clone()
+        };
+        let classes = self.booking_classes(db)?;
+        let f = self.filter_sql(db, filter)?;
+        let split = Self::split_parts(db, &f)?;
+        let sql = format!(
+            "{}SELECT t.id, t.account_id, t.booking_date, t.currency, cat.id, {} {LIST_FROM_SQL} WHERE {}",
+            f.cte, f.share_sql, f.where_sql
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(f.args.iter().map(|b| b.as_ref())))?;
+        while let Some(row) = rows.next()? {
+            let booking_id: i64 = row.get(0)?;
+            // the classes cover every live booking of this connection's data
+            let Some(class) = classes.get(&booking_id) else {
+                continue;
+            };
+            let text = |i| row.get_ref(i)?.as_str().map_err(rusqlite::Error::from);
+            let entry = GroupedEntry {
+                booking_id,
+                account_id: row.get(1)?,
+                date: text(2)?,
+                currency: text(3)?,
+                merchant: &class.merchant,
+                category_id: row.get(4)?,
+                flow: class.flow,
+                share: row.get(5)?,
+            };
+            let mut keep = |e: GroupedEntry<'_>| {
+                if keeps_entry(filter, e.flow, e.share, e.merchant) {
+                    visit(e);
+                }
+            };
+            match &class.entries {
+                ClassEntries::Whole(flow) => keep(GroupedEntry {
+                    flow: *flow,
+                    ..entry
+                }),
+                ClassEntries::Parts(_) => {
+                    for p in split
+                        .get(&booking_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                    {
+                        if let Some(flow) = class.part_flow(&p.uuid) {
+                            keep(GroupedEntry {
+                                category_id: p.category_id,
+                                flow,
+                                share: p.share,
+                                ..entry
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An entry of [`Vault::visit_kept_entries`]: a whole booking or one part of a split one.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupedEntry<'a> {
+    pub(crate) booking_id: i64,
+    pub(crate) account_id: i64,
+    pub(crate) date: &'a str,
+    pub(crate) currency: &'a str,
+    pub(crate) merchant: &'a Arc<str>,
+    pub(crate) category_id: Option<i64>,
+    pub(crate) flow: FlowKind,
+    /// The counted amount; linked refunds are netted when the user chose so (#714).
+    pub(crate) share: i64,
 }
 
 /// One entry of a booking as a visit hands it to a sum: the whole booking (`part_uuid`
@@ -2005,7 +2122,8 @@ pub(crate) struct SumsScope {
     /// `None`: every account.
     pub(crate) accounts: Option<HashSet<i64>>,
     account_count: usize,
-    /// The only currency added up (`account_currency`); `None`: as `planning::counts_in_sums`.
+    /// The only currency added up: for one side of the bookings (`BookingFilter::side`) or a single
+    /// account (`account_currency`); `None`: as `planning::counts_in_sums`.
     currency: Option<String>,
 }
 
@@ -2017,6 +2135,16 @@ impl SumsScope {
             account_count,
             currency: None,
         }
+    }
+
+    /// The bookings of one side add up in one currency, like the groups they come from
+    /// (`Vault::group_bookings`): also a single account keeps its other currencies apart (#569).
+    fn of_side(self, db: &rusqlite::Connection, filter: &BookingFilter) -> Result<Self, CoreError> {
+        if filter.side.is_none() {
+            return Ok(self);
+        }
+        let currency = Some(net_currency(db, filter)?);
+        Ok(Self { currency, ..self })
     }
 
     /// Whether the booking of `account_id` in `currency` enters the sums.
@@ -2111,7 +2239,8 @@ impl BookingClass {
         }
     }
 
-    /// Whether `filter` keeps the booking: when one of its entries passes.
+    /// Whether `filter` can keep the booking: when one of its entries passes. A `side` needs
+    /// the entries' shares, which a class lacks: that is left to `keeps_entry`.
     fn kept_by(&self, filter: &BookingFilter) -> bool {
         let mut kept = false;
         self.add_flows(|flow| kept |= keeps(filter, flow, &self.merchant));
@@ -2601,7 +2730,7 @@ impl Vault {
         // same lock as the page: a sync in between cannot shift the balances (#577)
         if filter.with_balances {
             (page.running_balances, page.day_balances) =
-                super::balances::page_balances(&db, &filter.account_ids, &page.transactions)?;
+                super::balances::page_balances(&db, filter.balance_accounts(), &page.transactions)?;
         }
         if filter.limit > 0 {
             let len = page.transactions.len() as u32;
@@ -2677,7 +2806,7 @@ impl Vault {
             // a split booking: each part with its own flow, kept when one part passes
             let (mut kept_parts, mut kept_cents) = (0, 0);
             if !class.add_shares(ours, share, |flow, share| {
-                if keeps(filter, flow, &class.merchant) {
+                if keeps_entry(filter, flow, share, &class.merchant) {
                     kept_parts += 1;
                     kept_cents += share;
                     if counts {
@@ -2856,9 +2985,12 @@ fn account_currency(
         .optional()?)
 }
 
-/// The currency `BookingPage::net_cents` is in: the one of the account if exactly one is
-/// chosen, else EUR.
-fn net_currency(db: &rusqlite::Connection, filter: &BookingFilter) -> Result<String, CoreError> {
+/// The currency sums that keep currencies apart are in: the one of the account if exactly one
+/// is chosen, else EUR.
+pub(crate) fn net_currency(
+    db: &rusqlite::Connection,
+    filter: &BookingFilter,
+) -> Result<String, CoreError> {
     use rusqlite::OptionalExtension;
     let currency: Option<String> = match filter.account_ids.split_first() {
         // the same id twice is one account (`sum_account_count`)
@@ -2880,17 +3012,21 @@ fn account_currencies(db: &rusqlite::Connection) -> Result<HashMap<i64, String>,
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The accounts whose bookings enter the sums (#337), and the currency of a single one.
+/// The accounts whose bookings enter the sums (#337), and the only currency they are in, if any.
 /// Behind `BookingFilter.respect_in_total`: every account for a proof context (the default).
 /// An explicit `account_ids` selection narrows the set — an empty result means "none" (zero
 /// sums), never "all accounts".
-fn totals_set(db: &rusqlite::Connection, filter: &BookingFilter) -> Result<SumsScope, CoreError> {
+pub(crate) fn totals_set(
+    db: &rusqlite::Connection,
+    filter: &BookingFilter,
+) -> Result<SumsScope, CoreError> {
     let currency = account_currency(db, filter)?;
     if !filter.respect_in_total {
-        return Ok(SumsScope {
+        return SumsScope {
             currency,
             ..SumsScope::every_booking(filter.account_ids.len())
-        });
+        }
+        .of_side(db, filter);
     }
     let allowed = crate::user_groups::total_account_ids(db)?;
     let accounts = if filter.account_ids.is_empty() {
@@ -2899,11 +3035,12 @@ fn totals_set(db: &rusqlite::Connection, filter: &BookingFilter) -> Result<SumsS
         let want: HashSet<i64> = filter.account_ids.iter().copied().collect();
         allowed.intersection(&want).copied().collect()
     };
-    Ok(SumsScope {
+    SumsScope {
         accounts: Some(accounts),
         account_count: filter.account_ids.len(),
         currency,
-    })
+    }
+    .of_side(db, filter)
 }
 
 /// `SumsScope` over the whole total set, not narrowed by a selection (`cashflow_by_period`,
@@ -3033,6 +3170,7 @@ impl Vault {
         let parts_filtered = narrows_by_category(&request.filter)
             || request.filter.uncategorized_only
             || request.filter.scope != BookingScope::All
+            || request.filter.side.is_some()
             || narrows_by_tags(&request.filter);
         let mut matching = parts_filtered.then(HashSet::new);
         let mut bookings = Vec::new();
@@ -3044,7 +3182,7 @@ impl Vault {
         }
         attach_matching_split_parts(&db, &mut bookings, None, matching.as_ref())?;
         let balances = if request.columns.running_balance || request.columns.daily_balance {
-            super::balances::page_balances(&db, &request.filter.account_ids, &bookings)?
+            super::balances::page_balances(&db, request.filter.balance_accounts(), &bookings)?
         } else {
             Default::default()
         };
@@ -3052,7 +3190,7 @@ impl Vault {
         if request.current_balance {
             account_ids.extend(bookings.iter().map(|b| b.account_id));
             if account_ids.is_empty() {
-                account_ids.extend(request.filter.account_ids.iter().copied());
+                account_ids.extend(request.filter.balance_accounts().iter().copied());
             }
         }
         let mut lines = Vec::new();
@@ -3138,12 +3276,14 @@ impl Vault {
             account_ids: filter.account_ids,
             category_id: filter.category_id,
             category_ids: filter.category_ids,
+            opened_in: filter.opened_in,
             include_subcategories: filter.include_subcategories,
             uncategorized_only: filter.uncategorized_only,
             scope: filter.scope,
             // tags narrow the parts of a split booking too (#2773)
             tag_ids: filter.tag_ids,
             untagged_only: filter.untagged_only,
+            side: filter.side,
             respect_in_total: false,
             ..Default::default()
         };
