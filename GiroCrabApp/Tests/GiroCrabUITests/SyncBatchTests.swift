@@ -377,7 +377,7 @@ final class SyncBatchTests: XCTestCase {
         model.requestSyncAll()
         try await waitForChallenge(of: logins[0])
         model.finishSync(error: CoreError.BrowserLoginRequired(message: "Bitte im Browser anmelden"))
-        model.webLoginImportedInSyncRun(logins[0].id, imported: 7)
+        model.webLoginImportedInSyncRun(logins[0], try summary(imported: 7))
         XCTAssertEqual(model.syncRun?.status(of: logins[0].id), .running, "counted only once the window closes")
         model.webLoginConnection = nil
         try await waitForChallenge(of: logins[1])
@@ -387,39 +387,17 @@ final class SyncBatchTests: XCTestCase {
         XCTAssertEqual(imported, 7)
     }
 
-    /// A portal login (Amazon orders, cards …) stores its import itself while its window is open:
-    /// it counts as fetched when the window closes. One closed without an import is skipped.
-    func testAPortalLoginFetchedInItsWindowIsNotSkipped() async throws {
-        let (vault, ids) = try portalLogins(3)
-        defer { model.cancelAllSync(); model.demoActive = true }
-        let order = #"{"code":"302-1","date":"5. März 2026","items":[{"title":"Artikel"}],"rows":[{"label":"Gesamtsumme:","value":"25,00 €","bold":true}]}"#
-        // the second login was fetched in an earlier run, long ago: that one does not count
-        _ = try vault.importAmazonOrders(connectionId: ids[1], ordersJson: #"{"orders":[\#(order)]}"#)
-        model.reloadAll()
-        let portals = try ids.map { id in try XCTUnwrap(model.connections.first { $0.id == id }) }
-        try await Task.sleep(for: .milliseconds(1100))   // the core stamps a fetch in whole seconds
-        model.syncRun = SyncRun(logins: portals.map { ($0.id, $0.displayName) })
-        model.syncQueue = Array(portals.dropFirst())
-        model.requestSync(portals[0])
-
-        try await waitUntil("first window") { model.webLoginConnection?.id == ids[0] }
-        _ = try vault.importAmazonOrders(connectionId: ids[0], ordersJson: #"{"orders":[\#(order)]}"#)
-        model.webLoginConnection = nil
-        try await waitUntil("second window") { model.webLoginConnection?.id == ids[1] }
-        guard case .done? = model.syncRun?.status(of: ids[0]) else {
-            return XCTFail("fetched login shown as \(String(describing: model.syncRun?.status(of: ids[0])))")
-        }
-        model.webLoginConnection = nil
-        try await waitUntil("third window") { model.webLoginConnection?.id == ids[2] }
-        XCTAssertEqual(model.syncRun?.status(of: ids[1]), .skipped(reason: AppModel.browserClosed))
-        model.webLoginConnection = nil
-        try await waitUntil("run over") { model.syncRun?.isFinished == true }
-        XCTAssertEqual(model.syncRun?.status(of: ids[2]), .skipped(reason: AppModel.browserClosed))
-        XCTAssertNil(model.portalBatchConnectionID)
+    /// The result of an import, with the given number of new bookings.
+    private func summary(imported: UInt32) throws -> SyncSummary {
+        let vault = try XCTUnwrap(model.vault)
+        let id = try vault.addBankConnection(connector: .amazonOrders, displayName: "", loginName: "test-summary")
+        var s = try vault.importAmazonOrders(connectionId: id, ordersJson: #"{"orders":[]}"#)
+        s.transactionsImported = imported
+        return s
     }
 
-    /// Portal logins whose browser window a run opens.
-    private func portalLogins(_ count: Int) throws -> (Vault, [Int64]) {
+    /// Amazon logins whose browser window a run opens, one after the other.
+    private func startPortalRun(_ count: Int) async throws -> [BankConnection] {
         // a demo model opens no browser windows; no policy source, so nothing goes online
         model.bankingPolicy = BankingPolicy(publicKeys: [], store: MemoryBankingPolicyStore(),
                                             fetcher: nil, bundled: nil, distribution: .developerID,
@@ -429,64 +407,73 @@ final class SyncBatchTests: XCTestCase {
         let ids = try (1...count).map { n in
             try vault.addBankConnection(connector: .amazonOrders, displayName: "", loginName: "test-user-\(n)")
         }
-        XCTAssertEqual(Set(ids).count, count)
         model.reloadAll()
-        return (vault, ids)
-    }
-
-    private func startRun(_ ids: [Int64]) throws {
         let logins = try ids.map { id in try XCTUnwrap(model.connections.first { $0.id == id }) }
         model.syncRun = SyncRun(logins: logins.map { ($0.id, $0.displayName) })
         model.syncQueue = Array(logins.dropFirst())
         model.requestSync(logins[0])
-    }
-
-    /// "Überspringen" right after the browser window closed, while the run still looks up
-    /// whether it was fetched: the login is skipped and the run goes on once.
-    func testSkippingWhileAClosedPortalWindowIsLookedUpGoesOnOnce() async throws {
-        let (_, ids) = try portalLogins(2)
-        defer { model.cancelAllSync(); model.demoActive = true }
-        try startRun(ids)
         try await waitUntil("first window") { model.webLoginConnection?.id == ids[0] }
-        model.webLoginConnection = nil
-        await Task.yield()   // the lookup has begun; its answer comes back to the main actor after this test's turn
-        XCTAssertEqual(model.syncRun?.status(of: ids[0]), .running)
-        model.skipCurrentSync()
-        XCTAssertEqual(model.syncRun?.status(of: ids[0]), .skipped(reason: AppModel.skippedByUser))
-        try await waitUntil("second window") { model.webLoginConnection?.id == ids[1] }
-        // the late answer of the lookup changes nothing
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(model.syncRun?.status(of: ids[0]), .skipped(reason: AppModel.skippedByUser))
-        XCTAssertEqual(model.syncRun?.status(of: ids[1]), .running)
-        XCTAssertEqual(model.webLoginConnection?.id, ids[1])
-        model.webLoginConnection = nil
-        try await waitUntil("run over") { model.syncRun?.isFinished == true }
+        return logins
     }
 
-    /// An import that left something out says so in its row, and the window stays open.
-    /// One window can store several captures: a later note does not replace an earlier one.
-    func testAPortalImportThatLeftBookingsOutKeepsItsNotes() async throws {
-        let (vault, ids) = try portalLogins(1)
+    private func importOrder(_ code: String, _ c: BankConnection) async throws {
+        let order = #"{"code":"\#(code)","date":"5. März 2026","items":[{"title":"Artikel"}],"rows":[{"label":"Gesamtsumme:","value":"25,00 €","bold":true}]}"#
+        let pin = try XCTUnwrap(model.pinVault())
+        let stored = await model.importAmazonOrders(c, json: #"{"orders":[\#(order)]}"#, into: pin)
+        XCTAssertTrue(stored)
+    }
+
+    /// A portal login (Amazon orders, cards …) imports itself while its window is open: it
+    /// counts as fetched. One closed without an import is skipped, also right after a fetch.
+    func testAPortalLoginFetchedInItsWindowIsNotSkipped() async throws {
+        let logins = try await startPortalRun(2)
         defer { model.cancelAllSync(); model.demoActive = true }
-        try startRun(ids)
-        try await waitUntil("window") { model.webLoginConnection?.id == ids[0] }
-        var summary = try vault.importAmazonOrders(connectionId: ids[0], ordersJson: #"{"orders":[]}"#)
-        let connection = try XCTUnwrap(model.connections.first { $0.id == ids[0] })
-        summary.transactionsSkippedArchived = 2
-        let archived = String(AppModel.skippedArchivedNote(summary).dropFirst(3))
-        model.notePortalImportInSyncRun(connection, summary)
-        model.notePortalImportInSyncRun(connection, summary)
-        summary.transactionsSkippedArchived = 0
-        summary.historyIncomplete = true
-        let history = String(AppModel.historyNote(summary).dropFirst(3))
-        model.notePortalImportInSyncRun(connection, summary)
+        try await importOrder("302-1", logins[1])   // just before its own window opens: does not count
+        try await importOrder("302-1", logins[0])
+        XCTAssertEqual(model.syncRun?.status(of: logins[0].id), .running, "counted only once the window closes")
+        model.webLoginConnection = nil
+        try await waitUntil("second window") { model.webLoginConnection?.id == logins[1].id }
+        XCTAssertEqual(model.syncRun?.status(of: logins[0].id), .done(imported: 1, detail: nil))
         model.webLoginConnection = nil
         try await waitUntil("run over") { model.syncRun?.isFinished == true }
-        guard case .done(_, let detail?)? = model.syncRun?.status(of: ids[0]) else {
-            return XCTFail("note lost: \(String(describing: model.syncRun?.status(of: ids[0])))")
+        XCTAssertEqual(model.syncRun?.status(of: logins[1].id), .skipped(reason: AppModel.browserClosed))
+        XCTAssertNil(model.portalBatchConnectionID)
+    }
+
+    /// What an import left out stays in the login's row, and the window does not close by itself.
+    func testAPortalImportIntoAnArchivedAccountKeepsItsNote() async throws {
+        let c = try await startPortalRun(1)[0]
+        defer { model.cancelAllSync(); model.demoActive = true }
+        let vault = try XCTUnwrap(model.vault)
+        let order = #"{"orders":[{"code":"302-0","date":"4. März 2026","items":[],"rows":[{"label":"Gesamtsumme:","value":"5,00 €","bold":true}]}]}"#
+        _ = try vault.importAmazonOrders(connectionId: c.id, ordersJson: order)
+        let account = try XCTUnwrap(vault.listAccounts().first { $0.connectionId == c.id })
+        try vault.setAccountArchived(accountId: account.id, archived: true)
+        try await importOrder("302-1", c)
+        model.webLoginConnection = nil
+        try await waitUntil("run over") { model.syncRun?.isFinished == true }
+        guard case .done(_, let note?)? = model.syncRun?.status(of: c.id) else {
+            return XCTFail("note lost: \(String(describing: model.syncRun?.status(of: c.id)))")
         }
-        XCTAssertEqual(detail, "\(archived) · \(history)")
+        var left = try summary(imported: 0)
+        left.transactionsSkippedArchived = 1
+        XCTAssertEqual(note, String(AppModel.skippedArchivedNote(left).dropFirst(3)))
         XCTAssertEqual(model.syncRun?.closesItself, false)
+    }
+
+    /// One window can store several imports: bookings add up, and every note stays once.
+    func testSeveralImportsOfOnePortalWindowAddUp() async throws {
+        let c = try await startPortalRun(1)[0]
+        defer { model.cancelAllSync(); model.demoActive = true }
+        var archived = try summary(imported: 2)
+        archived.transactionsSkippedArchived = 3
+        var history = try summary(imported: 1)
+        history.historyIncomplete = true
+        for s in [archived, archived, history] { model.webLoginImportedInSyncRun(c, s) }
+        model.webLoginConnection = nil
+        try await waitUntil("run over") { model.syncRun?.isFinished == true }
+        let notes = [AppModel.skippedArchivedNote(archived), AppModel.historyNote(history)].map { String($0.dropFirst(3)) }
+        XCTAssertEqual(model.syncRun?.status(of: c.id), .done(imported: 5, detail: notes.joined(separator: " · ")))
     }
 
     /// "Alle abbrechen" while a PIN prompt is open (no bank dialog yet) ends the run at once:
@@ -512,7 +499,7 @@ final class SyncBatchTests: XCTestCase {
         model.requestSyncAll()
         try await waitForChallenge(of: logins[0])
         model.finishSync(error: CoreError.BrowserLoginRequired(message: "Bitte im Browser anmelden"))
-        model.webLoginImportedInSyncRun(logins[0].id, imported: 7)
+        model.webLoginImportedInSyncRun(logins[0], try summary(imported: 7))
         model.cancelAllSync()
         XCTAssertTrue(model.syncRunBrowserImports.isEmpty)
         try await waitUntil("run over") { model.syncRun?.isFinished == true && model.syncingConnectionID == nil }

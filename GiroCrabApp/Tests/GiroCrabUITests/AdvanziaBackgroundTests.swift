@@ -91,6 +91,47 @@ final class AdvanziaBackgroundTests: XCTestCase {
     override func tearDown() async throws {
         flow?.cancel(); flow = nil; model = nil; fake = nil; pin = nil; clearBankingBlock()
     }
+    /// A booking added by hand after the reload behind an import or the settings had read: its balance stays.
+    func testReloadKeepsTheBalanceOfABookingAddedMeanwhile() async throws {
+        let (model, pin) = (model!, pin!)
+        let cash = try XCTUnwrap(model.offlineAccounts.first { $0.currency == "EUR" }).id
+        let reloads: [(String, @MainActor () async -> Void)] = [
+            ("import", { await model.advanziaDidImport(pin: pin) }),
+            ("settings", { await model.advanziaSettingsDidSave(pin: pin) })
+        ]
+        for (name, reload) in reloads {
+            model.reloadAccounts()
+            let balance = try XCTUnwrap(model.account(for: cash)?.balanceCents)
+            let task = Task { await reload() }
+            for _ in 0..<2 { // the checkpoint, then the read
+                await Task.yield()
+                usleep(300_000) // off the main thread to the end; nothing is published while it is held
+            }
+            try model.saveManualBooking(accountId: cash, bookingId: nil, setup: ManualBookingSetup(
+                bookingDate: DateText.iso(Date()), amountCents: -12_34, counterparty: "Kiosk", purpose: "", categoryId: nil, note: ""))
+            await task.value
+            XCTAssertEqual(model.account(for: cash)?.balanceCents, balance - 12_34, name)
+        }
+    }
+
+    /// The reload after an import ends the refresh of an edit, so it has to bring that edit's counters itself.
+    func testReloadAfterAnImportShowsAnEditMadeMeanwhile() async throws {
+        let (model, pin) = (model!, pin!)
+        let booking = try XCTUnwrap(model.bookings.first { !$0.isPending && $0.splitCount == 0 })
+        let task = Task { await model.advanziaDidImport(pin: pin) }
+        for _ in 0..<2 { // as above
+            await Task.yield()
+            usleep(300_000)
+        }
+        let before = model.groups
+        model.setChecked(!booking.checked, for: booking)
+        await task.value
+        XCTAssertNil(model.categoryRefreshTask, "the next import would take it for an edit under way")
+        let now = try await pin.run { try $0.listAccountGroups() }
+        XCTAssertNotEqual(now, before, "the edit moves a counter")
+        XCTAssertEqual(model.groups, now)
+    }
+
     private func started() async throws -> AdvanziaWorkflow {
         let job = try XCTUnwrap(flow)
         job.start()
@@ -264,15 +305,15 @@ final class AdvanziaBackgroundTests: XCTestCase {
                                             distribution: .developerID, bundleVersion: "0.7.1")
     }
     /// Clicks in a form without a real order: true if it went out.
-    private func orderGoesOut() -> Bool {
+    private func orderGoesOut(errorIn error: ReferenceWritableKeyPath<AppModel, String?> = \.transferError) -> Bool {
         var sent = false
-        model.startOrder { sent = true }
+        model.startOrder(errorIn: error) { sent = true }
         return sent
     }
     private func checkEveryFormRefuses(_ what: String, line: UInt = #line) {
         let forms: [(ReferenceWritableKeyPath<AppModel, Bool>, () -> Void)] = [
             (\.showTransferSheet, { self.model.startTransfer() }), (\.showBatchSheet, { self.model.startBatch() }),
-            (\.showStandingSheet, { self.model.startStandingOrder() }), (\.showCollectionSheet, { XCTAssertFalse(self.orderGoesOut()) }),
+            (\.showStandingSheet, { self.model.startStandingOrder() }), (\.showCollectionSheet, { XCTAssertFalse(self.orderGoesOut(errorIn: \.mandateError)) }),
         ]
         model.transferDraft.name = "Erika Beispiel"
         for (form, click) in forms {
@@ -352,7 +393,7 @@ final class AdvanziaBackgroundTests: XCTestCase {
         let held = HeldFetcher(.success((open, try key.signature(for: open))))
         usePolicy(held, key: key)
         var sent = false
-        model.startOrder { sent = true }
+        model.startOrder(errorIn: \.transferError) { sent = true }
         XCTAssertNotNil(model.waitingOrderStart)
         model.advanziaWorkflow = job  // whatever let it through
         job.showPrompt = true

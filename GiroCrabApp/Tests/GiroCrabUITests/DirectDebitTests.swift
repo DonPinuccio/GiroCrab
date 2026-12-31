@@ -65,6 +65,73 @@ final class DirectDebitTests: XCTestCase {
     }
     #endif
 
+    /// A vault of its own with made-up data, for the switch from the demo.
+    private func secondVault() throws -> Vault {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("GiroCrab-Mandate-\(UUID().uuidString)")
+        addTeardownBlock { for s in ["", "-wal", "-shm", ".lock"] { try? FileManager.default.removeItem(atPath: url.path + s) } }
+        return try AppModel.openSeededDemoVault(at: url, key: Data(repeating: 9, count: 32))
+    }
+
+    /// Mandate and account ids repeat across vaults: files of the demo must not mark mandates of the own vault.
+    func testAnotherVaultDropsTheFormAndItsFiles() async throws {
+        let own = try secondVault()
+        await model.reloadMandates()
+        let shown = try XCTUnwrap(model.effectiveMandateAccount?.id)
+        // in the own vault the same ids are mandates of an account that the page does not show
+        let accounts = try own.listAccounts().filter { $0.iban.isEmpty && $0.id != shown }.map(\.id)
+        for (id, iban) in zip(accounts, ["DE93999999990000000001", "DE66999999990000000002"]) {
+            try own.setAccountKind(accountId: id, kind: .checking)
+            try own.setAccountIban(accountId: id, iban: iban)
+        }
+        for m in try own.listMandates(accountId: shown) {
+            var draft = MandateDraft(m)
+            draft.accountID = accounts[1]
+            _ = try own.saveMandate(id: m.id, input: draft.input)
+        }
+        let before = try own.listMandates(accountId: accounts[1])
+
+        model.openCollection()
+        for i in model.collectionLines.indices { model.collectionLines[i].lastCollection = true }
+        model.buildCollection(dueDate: Date())
+        await settle()
+        XCTAssertTrue(model.collectionFiles.contains { $0.sequence == "FNAL" })
+        model.editMandate(try XCTUnwrap(model.mandates.first))
+
+        model.useVault(own, demo: false)  // as `showOwnVault()` does
+        model.stopAutoSync()
+        model.mandateAccountID = accounts[0]
+        await model.reloadMandates()
+        XCTAssertFalse(model.showCollectionSheet)
+        XCTAssertTrue(model.collectionFiles.isEmpty)
+        XCTAssertNil(model.mandateDraft)
+        // what the buttons of the two forms do with what is left
+        if !model.collectionFiles.isEmpty { model.markCollected(model.collectionFiles, dueDate: Date()) }
+        model.saveMandateDraft()
+        await settle()
+        XCTAssertEqual(try own.listMandates(accountId: accounts[1]), before)
+    }
+
+    /// The files of the own vault may be at the bank already: the demo does not take their place unasked.
+    func testTheDemoWaitsForAnOpenForm() async throws {
+        model.demoActive = false
+        await model.reloadMandates()
+        let own = model.vault
+        for open in [{ self.model.openCollection() }, { self.model.editMandate(self.model.mandates[0]) }] {
+            open()
+            model.toast = nil
+            model.showSettings = true
+            model.loadDemoData()  // iPhone: „Demo-Daten laden“ in the settings
+            XCTAssertFalse(model.showSettings)
+            model.showDemo()
+            XCTAssertTrue(model.vault === own)
+            XCTAssertNotNil(model.toast)
+            model.showCollectionSheet = false
+            model.mandateDraft = nil
+        }
+        model.showDemo()
+        XCTAssertFalse(model.vault === own, "control")
+    }
+
     func testSavingADraftAddsAMandateAndRejectsBadInput() async throws {
         await model.reloadMandates()
         model.newMandate()
@@ -332,6 +399,63 @@ final class DirectDebitTests: XCTestCase {
         await settle()
         XCTAssertNil(model.mandateError)
         XCTAssertFalse(model.showCollectionSheet)
+    }
+
+    /// The mandate got another reference and a new one took the old: saving the mandate as the form knows it is
+    /// refused, marking it is not (#4406).
+    func testTheLastCollectionSwitchesTheMandateOffInOneStep() async throws {
+        await model.reloadMandates()
+        let mia = try XCTUnwrap(model.mandates.first { $0.active && $0.nextSequence == "RCUR" })
+        model.openCollection()
+        for i in model.collectionLines.indices {
+            model.collectionLines[i].included = model.collectionLines[i].id == mia.id
+            model.collectionLines[i].lastCollection = model.collectionLines[i].id == mia.id
+        }
+        model.buildCollection(dueDate: Date())
+        await settle()
+        XCTAssertEqual(model.collectionFiles.map(\.sequence), ["FNAL"], model.mandateError ?? "")
+        var renamed = MandateDraft(mia), other = MandateDraft(mia)
+        renamed.reference = "M-ANDERS"
+        other.name = "Neu Mitglied"
+        let vault = try XCTUnwrap(model.vault)
+        _ = try vault.saveMandate(id: mia.id, input: renamed.input)
+        _ = try vault.saveMandate(id: nil, input: other.input)
+
+        model.markCollected(model.collectionFiles, dueDate: Date())
+        await settle()
+        XCTAssertFalse(model.showCollectionSheet, model.mandateError ?? "")
+        let marked = try vault.listMandates(accountId: mia.accountId).first { $0.id == mia.id }
+        XCTAssertEqual(marked?.active, false)
+        XCTAssertEqual(marked?.lastCollected, DateText.iso(Date()))
+
+        // by hand it is refused, and that is told
+        model.showBookingSheet = true
+        model.setMandateActive(mia, false)
+        await settle()
+        XCTAssertNotNil(model.mandateError)
+        XCTAssertFalse(model.showBookingSheet, "the details would cover it on the iPhone")
+
+        // the answer comes after the vault was left: not told in the next one
+        model.mandateError = nil
+        model.setMandateActive(mia, false)
+        model.markCollected([], dueDate: Date())
+        model.releaseVaultState()
+        await settle()
+        XCTAssertNil(model.mandateError)
+    }
+
+    /// Nothing was stored, so the form must not close as if it had been.
+    func testMarkingWithoutAnOpenVaultKeepsTheForm() async throws {
+        await model.reloadMandates()
+        model.openCollection()
+        model.buildCollection(dueDate: Date())
+        await settle()
+        model.releaseVaultState()
+        model.markCollected(model.collectionFiles, dueDate: Date())
+        await settle()
+        XCTAssertNotNil(model.mandateError)
+        XCTAssertTrue(model.showCollectionSheet)
+        XCTAssertFalse(model.collectionFiles.isEmpty)
     }
 
     private func day(_ offset: Int) -> String {

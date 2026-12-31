@@ -143,7 +143,6 @@ extension AppModel {
         syncRun?.start(connection.id)
         // a new attempt: an import an earlier browser window reported does not count for it
         syncRunBrowserImports[connection.id] = nil
-        syncRunPortalNotes[connection.id] = nil
         // Bitcoin Core on a Mac without a node (the vault came over iCloud): not fetched here,
         // its balance comes from the Mac running the node
         if connection.connector == .bitcoinCore, !isDemo,
@@ -192,7 +191,6 @@ extension AppModel {
             // in "Alle Konten abrufen" closing the window goes on with the next login
             if syncRunActive {
                 portalBatchConnectionID = connection.id
-                portalBatchOpenedAt = Int64(Date().timeIntervalSince1970)
             }
             webLoginConnection = connection
             return
@@ -548,8 +546,7 @@ extension AppModel {
     /// on with the next one (on the last one it ends the batch with its notice).
     func skipCurrentSync() {
         guard syncRunActive, promptedOrder == nil else { cancelSync(); return }
-        // neither is set while a closed browser window is looked up (`webLoginClosedInSyncRun`)
-        if let id = activeChallenge?.connection.id ?? syncingConnectionID ?? syncRun?.running?.connectionID {
+        if let id = activeChallenge?.connection.id ?? syncingConnectionID {
             syncRun?.skip(id, reason: Self.skippedByUser)
             syncRunBrowserImports[id] = nil
         }
@@ -692,61 +689,37 @@ extension AppModel {
         action()
     }
 
-    /// The browser window of a run's login imported it itself (FNZ): its row is done.
-    /// Counted when the window closes, which moves the run on.
-    func webLoginImportedInSyncRun(_ id: Int64, imported: Int) {
-        guard syncRun?.status(of: id) == .running else { return }
-        syncRunBrowserImports[id] = imported
-    }
-
-    /// A portal window of the run stored a capture: what it left out stays in the login's row,
-    /// so the window does not close by itself as after a complete fetch. One window can store
-    /// several captures; the notes of all of them stay.
-    func notePortalImportInSyncRun(_ connection: BankConnection, _ s: SyncSummary) {
+    /// The browser window of a run's login stored an import: every portal window reports each of
+    /// its imports (`scripts/lint-connectors.sh`). Its row is done once the window closes, which
+    /// moves the run on, and keeps what the imports left out.
+    func webLoginImportedInSyncRun(_ connection: BankConnection, _ s: SyncSummary) {
         guard syncRun?.status(of: connection.id) == .running else { return }
-        for note in syncRunNotes(s, connection) where syncRunPortalNotes[connection.id]?.contains(note) != true {
-            syncRunPortalNotes[connection.id, default: []].append(note)
-        }
+        var stored = syncRunBrowserImports[connection.id] ?? (imported: 0, notes: [])
+        stored.imported += Int(s.transactionsImported)
+        stored.notes += syncRunNotes(s, connection).filter { !stored.notes.contains($0) }
+        syncRunBrowserImports[connection.id] = stored
     }
 
-    /// A browser login of the run closed without a sync of its own: the run goes on. It counts
-    /// as fetched when the window reported an import (`webLoginImportedInSyncRun`) or, for a
-    /// portal login, when the core stored one since the window opened (`portalOpenedAt`, Unix
-    /// seconds). Any other close leaves the login out.
-    func webLoginClosedInSyncRun(_ connection: BankConnection, portalOpenedAt: Int64? = nil) {
+    /// A browser login of the run closed without a sync of its own: the run goes on. Only an
+    /// import the window reported (`webLoginImportedInSyncRun`) counts as fetched; any other
+    /// close leaves the login out.
+    func webLoginClosedInSyncRun(_ connection: BankConnection) {
         guard syncRunActive else { return }
         let generation = syncGeneration
-        let id = connection.id
         Task { @MainActor [weak self] in
             // a skip, a sync started from the browser session or a cancel acts first
-            guard let self, self.runWaitsForClosedWebLogin(id, generation: generation) else { return }
-            if let imported = self.syncRunBrowserImports.removeValue(forKey: id) {
-                self.syncRun?.finish(id, imported: imported,
-                                     detail: String(localized: "Im Browser-Fenster abgerufen"))
+            guard let self, self.syncGeneration == generation, self.syncingConnectionID == nil,
+                  self.syncRun?.running?.connectionID == connection.id,
+                  self.pendingLogin == nil, self.setupRequest == nil, self.activeChallenge == nil,
+                  self.webLoginConnection == nil else { return }
+            if let stored = self.syncRunBrowserImports.removeValue(forKey: connection.id) {
+                self.syncRun?.finish(connection.id, imported: stored.imported,
+                                     detail: stored.notes.isEmpty ? nil : stored.notes.joined(separator: " · "))
             } else {
-                var fetched = false
-                if let portalOpenedAt {
-                    let lastSync = try? await self.vaultOffMain {
-                        try $0.listBankConnections().first { $0.id == id }?.lastSyncUnix
-                    }
-                    guard self.runWaitsForClosedWebLogin(id, generation: generation) else { return }
-                    if let lastSync = lastSync ?? nil { fetched = lastSync >= portalOpenedAt }
-                }
-                if fetched {
-                    self.syncRun?.finish(id, imported: nil,
-                                         detail: self.syncRunPortalNotes.removeValue(forKey: id)?.joined(separator: " · "))
-                } else {
-                    self.syncRun?.skip(id, reason: Self.browserClosed)
-                }
+                self.syncRun?.skip(connection.id, reason: Self.browserClosed)
             }
             self.syncNextInQueue()
         }
-    }
-
-    /// The run still stands at the login whose browser window closed, with no other prompt open.
-    private func runWaitsForClosedWebLogin(_ id: Int64, generation: Int) -> Bool {
-        syncGeneration == generation && syncingConnectionID == nil && syncRun?.running?.connectionID == id
-            && pendingLogin == nil && setupRequest == nil && activeChallenge == nil && webLoginConnection == nil
     }
 
     /// Errors answered with a prompt (setup form, browser login, FinTS registration)
@@ -1054,7 +1027,10 @@ extension AppModel {
                 let report = { [self] (unplaced: Int) in
                     documentsVersion += 1
                     let n = max(0, accountDocuments(accountID).count - before)
-                    var note = Self.statementsNote(name, added: n, hints: hints, finTS: finTS)
+                    let elsewhere = finTS ? Int(s.documentsElsewhere) : 0
+                    var note = Self.statementsNote(name, added: n, hints: hints, finTS: finTS && elsewhere == 0)
+                    if elsewhere == 1 { note += " · " + String(localized: "1 weiteres Dokument liegt unter „Belege & Postbox“.") }
+                    if elsewhere > 1 { note += " · " + String(localized: "\(elsewhere) weitere Dokumente liegen unter „Belege & Postbox“.") }
                     // a partial download or a failed placement must not look like a finished fetch
                     if !warnings.isEmpty { note += " · " + warnings.joined(separator: " / ") }
                     if unplaced > 0 { note += " · " + String(localized: "\(unplaced) Dokumente konnten keinem Konto zugeordnet werden.") }
@@ -1283,7 +1259,11 @@ extension AppModel {
         let generation = syncGeneration
         guard inRun, s != nil else {
             syncingConnectionID = nil
-            Task { await self.end(s, givenUp, message: message) }
+            fetchesEnding += 1
+            Task {
+                await self.end(s, givenUp, message: message)
+                self.fetchesEnding -= 1
+            }
             // no bank dialog to wait for (a PIN or setup prompt was open): the run is over now
             if inRun { syncNextInQueue() }
             return
