@@ -366,7 +366,10 @@ impl Vault {
                     message: "not an Amazon connection".into(),
                 });
             }
-            let capture = serde_json::from_str::<Capture>(&orders_json);
+            let mut capture = serde_json::from_str::<Capture>(&orders_json);
+            if let Ok(c) = &mut capture {
+                self.revive_billed_orders(connection_id, &mut c.orders)?;
+            }
             let mut parsed = capture
                 .as_ref()
                 .map(|c| bookings(&c.orders))
@@ -446,6 +449,36 @@ fn never_billed(o: &Order) -> bool {
 }
 
 impl Vault {
+    /// An order taken back earlier that shows a total again was billed after all, even if the
+    /// page still calls it cancelled: it is read like any other, refunds included.
+    fn revive_billed_orders(
+        &self,
+        connection_id: i64,
+        orders: &mut [Order],
+    ) -> Result<(), CoreError> {
+        let db = self.db()?;
+        for o in orders.iter_mut() {
+            if !o.cancelled || order_cents(o).is_none_or(|t| t < 0) {
+                continue;
+            }
+            let withdrawn: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transactions t
+                   JOIN accounts a ON a.id = t.account_id
+                  WHERE a.connection_id = ?1 AND a.external_ref = ?2 AND a.archived_unix IS NULL
+                    AND a.deleted_ms IS NULL AND t.external_id = ?3
+                    AND t.advanzia_hold_ms < 0 AND t.deleted_ms = -t.advanzia_hold_ms)",
+                rusqlite::params![
+                    connection_id,
+                    format!("amazon-orders-{connection_id}"),
+                    format!("amazon:{}", o.code.trim())
+                ],
+                |r| r.get(0),
+            )?;
+            o.cancelled = !withdrawn;
+        }
+        Ok(())
+    }
+
     /// Takes back the bookings of orders cancelled after an earlier fetch stored them;
     /// `bookings` only leaves out new ones. Reversible: a capture that bills the order again
     /// brings the booking back.
@@ -1299,6 +1332,37 @@ mod tests {
         assert_eq!(
             live(&v, conn),
             (vec![("amazon:302-2".to_string(), -1000)], -1000)
+        );
+    }
+
+    /// A total on a withdrawn order brings it back, also while the page still says cancelled;
+    /// a cancelled order that was never stored stays out.
+    #[test]
+    fn withdrawn_order_with_a_total_returns_while_still_marked_cancelled() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-billed");
+        let import = |json: &str| {
+            Arc::clone(&v)
+                .import_amazon_orders(conn, json.into())
+                .unwrap();
+        };
+        import(BILLED);
+        import(r#"{"orders":[{"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true}]}"#);
+        import(
+            r#"{"orders":[
+            {"code":"302-1","date":"5. März 2026","cancelled":true,
+             "rows":[{"label":"Gesamtsumme:","value":"25,00 €","bold":true}]},
+            {"code":"302-9","date":"7. März 2026","cancelled":true,
+             "rows":[{"label":"Gesamtsumme:","value":"5,00 €","bold":true}]}]}"#,
+        );
+        assert_eq!(
+            live(&v, conn),
+            (
+                vec![
+                    ("amazon:302-1".to_string(), -2500),
+                    ("amazon:302-2".to_string(), -1000)
+                ],
+                -3500
+            )
         );
     }
 }
