@@ -1272,16 +1272,33 @@ mod tests {
         assert!(v.list_transaction_splits(id).unwrap().is_empty());
     }
 
-    /// The balance follows in the withdrawal itself, not only at the end of the import.
+    /// The balance follows in the withdrawal itself: it is right even if storing the rest of the
+    /// import fails.
     #[test]
-    fn withdrawing_a_cancelled_order_updates_the_balance_at_once() {
+    fn a_failed_import_leaves_the_balance_without_the_withdrawn_order() {
         let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-balance");
         Arc::clone(&v)
             .import_amazon_orders(conn, BILLED.into())
             .unwrap();
-        let cancelled =
-            order(r#"{"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true}"#);
-        v.withdraw_cancelled_orders(conn, &[cancelled]).unwrap();
-        assert_eq!(live(&v, conn).1, -1000);
+        v.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_store BEFORE INSERT ON transactions
+                 WHEN NEW.external_id = 'amazon:302-3' BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .unwrap();
+        let next = r#"{"orders":[
+            {"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true},
+            {"code":"302-3","date":"7. März 2026","items":[{"title":"Artikel C"}],
+             "rows":[{"label":"Gesamtsumme:","value":"5,00 €","bold":true}]}]}"#;
+        assert!(
+            Arc::clone(&v)
+                .import_amazon_orders(conn, next.into())
+                .is_err()
+        );
+        assert_eq!(
+            live(&v, conn),
+            (vec![("amazon:302-2".to_string(), -1000)], -1000)
+        );
     }
 }
