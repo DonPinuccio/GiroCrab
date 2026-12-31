@@ -633,6 +633,9 @@ pub struct RemoteSecurityTransaction {
 
 #[derive(Debug, Default, Clone)]
 pub struct FetchResult {
+    /// The bookings could not be fetched, only `documents` came: storing them must not
+    /// count as a sync of the login (no sync time, no pending history done).
+    pub documents_only: bool,
     /// More history is left for the next sync (securities activities and their documents).
     pub history_incomplete: bool,
     pub history_remaining: u32,
@@ -697,6 +700,9 @@ pub struct FetchResult {
     /// The comdirect PostBox next to a FinTS login was fetched (#838): its
     /// last fetch date moves on.
     pub postbox_fetched: bool,
+    /// How often the C24 statement window had been reset when this sync began:
+    /// after another reset the window does not move.
+    pub c24_window_generation: Option<String>,
     /// `source_url` of PostBox documents that were listed but could not be downloaded
     /// (`postbox_fetched` is false then): their tries are counted per login.
     pub postbox_failed: Vec<String>,

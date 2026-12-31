@@ -7630,6 +7630,17 @@
         }
       }
     },
+    "Auch andere C24-Konten abrufen" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also fetch other C24 accounts"
+          }
+        }
+      }
+    },
     "Auch eine CSV-Datei mit Datum und Kurs." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28661,6 +28672,17 @@
         }
       }
     },
+    "Kontoauszüge aus dem C24 Web-Banking für die hier aktiven Konten und ihre Pockets, höchstens einmal pro Woche beim Abruf. Sie scannen dafür einen QR-Code mit der C24-App und geben Ihre Web-PIN ein. Die PIN wird nicht gespeichert. Die Schnittstelle ist inoffiziell." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Statements from C24 web banking for the accounts active here and their pockets, at most once a week when syncing. You scan a QR code with the C24 app and enter your web PIN. The PIN is not stored. The interface is unofficial."
+          }
+        }
+      }
+    },
     "Kontoauszüge automatisch beim Sync abrufen" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28690,6 +28712,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Statements and documents (%1$u, %2$@)"
+          }
+        }
+      }
+    },
+    "Kontoauszüge von C24 nicht abgerufen." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "C24 statements not fetched."
           }
         }
       }
