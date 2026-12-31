@@ -456,10 +456,11 @@ impl Vault {
     ) -> Result<(), CoreError> {
         let db = self.db()?;
         let tx = db.unchecked_transaction()?;
+        let mut withdrawn_from = None;
         for o in orders.iter().filter(|o| never_billed(o)) {
-            let stored: Option<i64> = tx
+            let stored: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT t.id FROM transactions t
+                    "SELECT t.id, a.id FROM transactions t
                        JOIN accounts a ON a.id = t.account_id
                       WHERE a.connection_id = ?1 AND a.external_ref = ?2 AND a.archived_unix IS NULL
                         AND a.deleted_ms IS NULL AND t.external_id = ?3 AND t.deleted_ms IS NULL",
@@ -468,12 +469,17 @@ impl Vault {
                         format!("amazon-orders-{connection_id}"),
                         format!("amazon:{}", o.code.trim())
                     ],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(id) = stored {
+            if let Some((id, account_id)) = stored {
                 crate::sync_merge::withdraw_booking(&tx, id, crate::dates::now_ms())?;
+                withdrawn_from = Some(account_id);
             }
+        }
+        // right away: a later step of the import may fail
+        if let Some(account_id) = withdrawn_from {
+            crate::opening_balance::recompute(&tx, account_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -557,6 +563,7 @@ impl Vault {
                                     amount_ms = next_version_stamp(amount_ms) WHERE id = ?2",
                             rusqlite::params![b.cents, id],
                         )?;
+                        drop_stale_splits(&tx, id)?;
                     }
                     b.id = external_id;
                     continue;
@@ -571,30 +578,7 @@ impl Vault {
                         "UPDATE accounts SET balance_cents=balance_cents+?1 WHERE id=?2",
                         rusqlite::params![b.cents - old, acc_id],
                     )?;
-                    // splits summed to the old amount (#1471): the correction
-                    // invalidates the allocation — dropped and STAMPED newer in
-                    // the same transaction, so the empty state survives the
-                    // next field merge against a peer's stale allocation
-                    tx.execute(
-                        "UPDATE transactions SET splits_ms = next_version_stamp(splits_ms)
-                          WHERE id = ?1
-                            AND EXISTS(SELECT 1 FROM transaction_splits WHERE transaction_id = ?1)",
-                        rusqlite::params![id],
-                    )?;
-                    let parts: Vec<String> = tx
-                        .prepare_cached(
-                            "SELECT uuid FROM transaction_splits WHERE transaction_id = ?1",
-                        )?
-                        .query_map([id], |r| r.get(0))?
-                        .collect::<Result<_, _>>()?;
-                    crate::tags::hide_entries(&tx, id, &parts)?;
-                    tx.execute(
-                        "DELETE FROM transaction_splits WHERE transaction_id = ?1",
-                        rusqlite::params![id],
-                    )?;
-                    // the booking keeps the tags of its parts (#2773)
-                    crate::tags::normalize_part_tags(&tx, Some(id))?;
-                    crate::planning::enforce_split_rules_for(&tx, id)?;
+                    drop_stale_splits(&tx, id)?;
                 }
                 // Keep the original stable booking key (also used by sync and
                 // attachments); store_fetch must recognise this as the same row.
@@ -604,6 +588,31 @@ impl Vault {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Splits summed to the old amount (#1471): a corrected total invalidates the allocation. It is
+/// dropped and STAMPED newer in the caller's transaction, so the empty state survives the next
+/// field merge against a peer's stale allocation.
+fn drop_stale_splits(conn: &rusqlite::Connection, id: i64) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE transactions SET splits_ms = next_version_stamp(splits_ms)
+          WHERE id = ?1
+            AND EXISTS(SELECT 1 FROM transaction_splits WHERE transaction_id = ?1)",
+        rusqlite::params![id],
+    )?;
+    let parts: Vec<String> = conn
+        .prepare_cached("SELECT uuid FROM transaction_splits WHERE transaction_id = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    crate::tags::hide_entries(conn, id, &parts)?;
+    conn.execute(
+        "DELETE FROM transaction_splits WHERE transaction_id = ?1",
+        rusqlite::params![id],
+    )?;
+    // the booking keeps the tags of its parts (#2773)
+    crate::tags::normalize_part_tags(conn, Some(id))?;
+    crate::planning::enforce_split_rules_for(conn, id)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1229,5 +1238,50 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Parts of the old total must not survive an order that returns with another one.
+    #[test]
+    fn withdrawn_order_returning_with_another_total_drops_its_parts() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-parts");
+        let import = |json: &str| {
+            Arc::clone(&v)
+                .import_amazon_orders(conn, json.into())
+                .unwrap();
+        };
+        import(BILLED);
+        let id: i64 = v
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM transactions WHERE external_id = 'amazon:302-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let line = |amount_cents| crate::models::TransactionSplitInput {
+            uuid: None,
+            category_id: None,
+            amount_cents,
+            note: String::new(),
+        };
+        v.set_transaction_splits(id, vec![line(-1000), line(-1500)])
+            .unwrap();
+        import(r#"{"orders":[{"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true}]}"#);
+        import(&BILLED.replace("25,00", "30,00"));
+        assert!(v.list_transaction_splits(id).unwrap().is_empty());
+    }
+
+    /// The balance follows in the withdrawal itself, not only at the end of the import.
+    #[test]
+    fn withdrawing_a_cancelled_order_updates_the_balance_at_once() {
+        let (_dir, v, conn) = amazon_vault("girocrab-amazon-cancelled-balance");
+        Arc::clone(&v)
+            .import_amazon_orders(conn, BILLED.into())
+            .unwrap();
+        let cancelled =
+            order(r#"{"code":"302-1","date":"5. März 2026","rows":[],"cancelled":true}"#);
+        v.withdraw_cancelled_orders(conn, &[cancelled]).unwrap();
+        assert_eq!(live(&v, conn).1, -1000);
     }
 }
